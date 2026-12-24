@@ -687,8 +687,8 @@ export const McpDebugCommand = cmd({
         prompts.log.info(`Auth status: ${getAuthStatusIcon(authStatus)} ${getAuthStatusText(authStatus)}`)
 
         if (grantInfo) {
-          prompts.log.info(`  Issuer: ${grantInfo.issuer}`)
-          prompts.log.info(`  Client ID: ${grantInfo.clientId}`)
+          if (grantInfo.issuer) prompts.log.info(`  Issuer: ${grantInfo.issuer}`)
+          if (grantInfo.clientId) prompts.log.info(`  Client ID: ${grantInfo.clientId}`)
           if (grantInfo.expiresAt) {
             const expiresDate = new Date(grantInfo.expiresAt)
             const isExpired = grantInfo.expiresAt < Date.now()

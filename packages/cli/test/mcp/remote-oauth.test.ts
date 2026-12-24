@@ -567,3 +567,149 @@ test("DCR failure rolls back acquired callback lease and discoverMetadata honors
     await server.stop(true)
   }
 })
+
+test("reads legacy mcp-auth.json entries in-place, migrates on refresh while preserving sibling entries, and defaults store file to mcp-auth.json", async () => {
+  const { existsSync, readFileSync, rmSync } = await import("node:fs")
+  const path = await import("node:path")
+  const { Global } = await import("../../src/global")
+
+  let refreshed = 0
+  let expireLegacy = false
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const u = new URL(req.url)
+      if (u.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        return Response.json({ resource: `${u.origin}/mcp`, authorization_servers: [u.origin] })
+      }
+      if (u.pathname === "/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: u.origin,
+          authorization_endpoint: `${u.origin}/auth`,
+          token_endpoint: `${u.origin}/token`,
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+        })
+      }
+      if (u.pathname === "/token") {
+        const data = new URLSearchParams(await req.text())
+        if (data.get("grant_type") === "refresh_token") {
+          refreshed++
+          expect(data.get("client_id")).toBe("legacy-cid")
+          expect(data.get("refresh_token")).toBe("legacy-refresh")
+          return Response.json({
+            access_token: "migrated-access",
+            refresh_token: "migrated-refresh",
+            token_type: "Bearer",
+            expires_in: 3600,
+          })
+        }
+        return Response.json({ access_token: "new-access", token_type: "Bearer", expires_in: 3600 })
+      }
+      if (u.pathname === "/mcp") {
+        const auth = req.headers.get("authorization")
+        if (!expireLegacy && auth === "Bearer legacy-access") return new Response("legacy-ok", { status: 200 })
+        if (auth === "Bearer migrated-access") return new Response("migrated-ok", { status: 200 })
+        return new Response(null, { status: 401 })
+      }
+      return new Response(null, { status: 404 })
+    },
+  })
+
+  const cfg = { type: "remote" as const, url: `${server.url.origin}/mcp` }
+  const legacyFile = path.join(Global.Path.data, "mcp-auth.json")
+  const initialLegacy = {
+    notion: {
+      serverUrl: cfg.url,
+      tokens: {
+        accessToken: "legacy-access",
+        refreshToken: "legacy-refresh",
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        scope: "read",
+      },
+      clientInfo: {
+        clientId: "legacy-cid",
+        clientSecret: "legacy-secret",
+      },
+    },
+    sibling: {
+      serverUrl: "https://sibling.example.org/mcp",
+      tokens: {
+        accessToken: "sibling-access",
+        expiresAt: Math.floor(Date.now() / 1000) + 3600,
+      },
+      clientInfo: { clientId: "sibling-cid" },
+    },
+    noClient: {
+      serverUrl: cfg.url,
+      tokens: {
+        accessToken: "noclient-access",
+        refreshToken: "noclient-refresh",
+        expiresAt: Math.floor(Date.now() / 1000) - 60,
+      },
+    },
+  }
+
+  try {
+    await Bun.write(legacyFile, JSON.stringify(initialLegacy, null, 2))
+    const manager = new RemoteOAuth()
+
+    // 1. Reads legacy entries directly from mcp-auth.json without re-login.
+    expect(manager.authorized("notion", cfg)).toBe(true)
+    expect(manager.authStatus("notion", cfg)).toBe("authenticated")
+    expect(manager.grantInfo("notion", cfg)).toMatchObject({
+      name: "notion",
+      url: cfg.url,
+      clientId: "legacy-cid",
+      hasTokens: true,
+      hasRefreshToken: true,
+    })
+    expect(manager.listStored().map((x) => x.name).sort()).toEqual(["noClient", "notion", "sibling"])
+
+    // URL or explicit clientId mismatch never reuses the legacy entry.
+    expect(manager.authorized("notion", { type: "remote", url: `${server.url.origin}/other` })).toBe(false)
+    expect(manager.authorized("notion", { ...cfg, oauth: { clientId: "different-cid" } })).toBe(false)
+
+    // 2. Active transport uses the legacy Bearer token seamlessly.
+    const transport = manager.transport("notion", cfg)
+    const r1 = await transport(cfg.url, { method: "GET" })
+    expect(r1.status).toBe(200)
+    expect(await r1.text()).toBe("legacy-ok")
+
+    // 3. When legacy token hits 401, refresh migrates `notion` in-place to the new hashed key in mcp-auth.json
+    //    while keeping `generation` stable and leaving `sibling` untouched.
+    expireLegacy = true
+    const r2 = await transport(cfg.url, { method: "GET" })
+    expect(r2.status).toBe(200)
+    expect(await r2.text()).toBe("migrated-ok")
+    expect(refreshed).toBe(1)
+
+    expect(existsSync(legacyFile)).toBe(true)
+    expect(existsSync(path.join(Global.Path.data, "mcp-oauth.json"))).toBe(false)
+    const onDisk = JSON.parse(readFileSync(legacyFile, "utf8")) as Record<string, unknown>
+    expect(onDisk.notion).toBeUndefined()
+    expect(onDisk.sibling).toEqual(initialLegacy.sibling)
+    const migratedValues = Object.values(onDisk).filter(
+      (entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && "generation" in entry,
+    )
+    expect(migratedValues).toHaveLength(1)
+    expect(migratedValues[0]?.legacy).toBeUndefined()
+
+    // 4. Legacy entry missing clientId cannot refresh -> cleaned up and marked expired.
+    const noClientTransport = manager.transport("noClient", cfg)
+    await expect(noClientTransport(cfg.url, { method: "GET" })).rejects.toThrow("OAuth authentication required")
+    expect(manager.authorized("noClient", cfg)).toBe(false)
+    expect(manager.expired("noClient", cfg)).toBe(true)
+    const afterInvalid = JSON.parse(readFileSync(legacyFile, "utf8")) as Record<string, unknown>
+    expect(afterInvalid.noClient).toBeUndefined()
+
+    // 5. forgetByName cleans up untouched legacy sibling entry too.
+    await manager.forgetByName("sibling")
+    await manager.forget("notion", cfg)
+    expect(existsSync(legacyFile)).toBe(false)
+  } finally {
+    rmSync(legacyFile, { force: true })
+    await server.stop(true)
+  }
+})

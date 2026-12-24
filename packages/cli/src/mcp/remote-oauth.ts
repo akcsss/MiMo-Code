@@ -88,6 +88,26 @@ type Grant = {
   endpoint: string
   resource?: string
   metadataUrl?: string
+  /** In-memory marker for entries read from legacy `mcp-auth.json` format; never persisted. */
+  legacy?: true
+}
+
+type LegacyEntry = {
+  tokens?: {
+    accessToken: string
+    refreshToken?: string
+    expiresAt?: number
+    scope?: string
+  }
+  clientInfo?: {
+    clientId: string
+    clientSecret?: string
+    clientIdIssuedAt?: number
+    clientSecretExpiresAt?: number
+  }
+  codeVerifier?: string
+  oauthState?: string
+  serverUrl?: string
 }
 type Attempt = { signal: AbortController; url?: string }
 const callback = "http://127.0.0.1:" + OAUTH_CALLBACK_PORT + OAUTH_CALLBACK_PATH
@@ -155,7 +175,7 @@ function defaultClientMetadataUrl(): string | undefined {
 }
 
 function defaultStorePath(): string {
-  return path.join(Global.Path.data, "mcp-oauth.json")
+  return path.join(Global.Path.data, "mcp-auth.json")
 }
 
 function defaultRead(): string | undefined {
@@ -217,7 +237,87 @@ export function key(name: string, config: Remote): string {
 function withTokens(grant: Grant, tokens: OAuthTokens): Grant {
   if (!tokens.access_token || tokens.token_type.toLowerCase() !== "bearer" || (tokens.expires_in ?? 1) <= 0)
     throw new Error("Invalid OAuth token response")
-  return { ...grant, tokens, expires: tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : undefined }
+  const { legacy: _legacy, ...persisted } = grant
+  return { ...persisted, tokens, expires: tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : undefined }
+}
+
+function isGrant(value: unknown): value is Grant {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  const tokens = record.tokens as Record<string, unknown> | undefined
+  const client = record.client as Record<string, unknown> | undefined
+  return (
+    typeof record.generation === "string" &&
+    typeof record.issuer === "string" &&
+    typeof record.endpoint === "string" &&
+    !!tokens &&
+    typeof tokens.access_token === "string" &&
+    !!client &&
+    typeof client.client_id === "string"
+  )
+}
+
+function isLegacyEntry(value: unknown): value is LegacyEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value) || isGrant(value)) return false
+  const record = value as Record<string, unknown>
+  const tokens = record.tokens as Record<string, unknown> | undefined
+  const clientInfo = record.clientInfo as Record<string, unknown> | undefined
+  return (
+    (!!tokens && typeof tokens.accessToken === "string") ||
+    (!!clientInfo && typeof clientInfo.clientId === "string") ||
+    typeof record.serverUrl === "string" ||
+    typeof record.codeVerifier === "string" ||
+    typeof record.oauthState === "string"
+  )
+}
+
+function legacyExpiresMs(expiresAt?: number): number | undefined {
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return undefined
+  return expiresAt > 1e12 ? expiresAt : expiresAt * 1000
+}
+
+function projectLegacyGrant(name: string, config: Remote, entry: LegacyEntry): Grant | undefined {
+  if (!entry.serverUrl || entry.serverUrl !== config.url) return undefined
+  if (!entry.tokens?.accessToken) return undefined
+  const configOAuth = config.oauth || {}
+  const clientInfo =
+    entry.clientInfo &&
+    (!entry.clientInfo.clientSecretExpiresAt || entry.clientInfo.clientSecretExpiresAt >= Date.now() / 1000)
+      ? entry.clientInfo
+      : undefined
+  if (configOAuth.clientId && clientInfo?.clientId && clientInfo.clientId !== configOAuth.clientId) {
+    return undefined
+  }
+  const clientId = configOAuth.clientId ?? clientInfo?.clientId ?? ""
+  const clientSecret = configOAuth.clientId ? configOAuth.clientSecret : clientInfo?.clientSecret
+  const client: OAuthClientInformationMixed = {
+    client_id: clientId,
+    ...(clientSecret ? { client_secret: clientSecret } : {}),
+    ...(clientInfo?.clientIdIssuedAt ? { client_id_issued_at: clientInfo.clientIdIssuedAt } : {}),
+    ...(clientInfo?.clientSecretExpiresAt ? { client_secret_expires_at: clientInfo.clientSecretExpiresAt } : {}),
+  }
+  const generation =
+    "legacy:" +
+    createHash("sha256")
+      .update(JSON.stringify([name, entry.serverUrl, clientId]))
+      .digest("hex")
+      .slice(0, 24)
+  return {
+    name,
+    url: config.url,
+    generation,
+    client,
+    tokens: {
+      access_token: entry.tokens.accessToken,
+      token_type: "Bearer",
+      refresh_token: entry.tokens.refreshToken,
+      scope: entry.tokens.scope,
+    },
+    expires: legacyExpiresMs(entry.tokens.expiresAt),
+    issuer: "",
+    endpoint: "",
+    legacy: true,
+  }
 }
 
 function isRemoteConfig(value: unknown): value is Remote {
@@ -273,12 +373,12 @@ export class RemoteOAuth {
     return this.host.open ? this.host.open(url) : defaultOpen(url)
   }
 
-  private all(): Record<string, Grant> {
+  private rawAll(): Record<string, unknown> {
     const raw = this.readStore()
     if (!raw) return {}
     try {
       const parsed = JSON.parse(raw)
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, Grant>) : {}
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {}
     } catch {
       log.warn("ignoring unreadable oauth credential store")
       return {}
@@ -294,8 +394,16 @@ export class RemoteOAuth {
     }
   }
 
+  private grantFrom(raw: Record<string, unknown>, name: string, config: Remote): Grant | undefined {
+    const current = raw[key(name, config)]
+    if (isGrant(current)) return current
+    const legacy = raw[name]
+    if (isLegacyEntry(legacy)) return projectLegacyGrant(name, config, legacy)
+    return undefined
+  }
+
   private grant(name: string, config: Remote) {
-    return this.all()[key(name, config)]
+    return this.grantFrom(this.rawAll(), name, config)
   }
 
   generation(name: string, config: Remote) {
@@ -320,7 +428,7 @@ export class RemoteOAuth {
 
   grantInfo(name: string, config: Remote): StoredGrantSummary | undefined {
     const id = key(name, config)
-    const grant = this.all()[id]
+    const grant = this.grant(name, config)
     if (!grant) return undefined
     return {
       id,
@@ -335,16 +443,33 @@ export class RemoteOAuth {
   }
 
   listStored(): StoredGrantSummary[] {
-    return Object.entries(this.all()).map(([id, grant]) => ({
-      id,
-      name: grant.name,
-      url: grant.url,
-      clientId: grant.client.client_id,
-      hasTokens: Boolean(grant.tokens?.access_token),
-      hasRefreshToken: Boolean(grant.tokens?.refresh_token),
-      expiresAt: grant.expires,
-      issuer: grant.issuer,
-    }))
+    const out: StoredGrantSummary[] = []
+    for (const [id, entry] of Object.entries(this.rawAll())) {
+      if (isGrant(entry)) {
+        out.push({
+          id,
+          name: entry.name,
+          url: entry.url,
+          clientId: entry.client.client_id,
+          hasTokens: Boolean(entry.tokens?.access_token),
+          hasRefreshToken: Boolean(entry.tokens?.refresh_token),
+          expiresAt: entry.expires,
+          issuer: entry.issuer,
+        })
+      } else if (isLegacyEntry(entry) && (entry.tokens?.accessToken || entry.clientInfo?.clientId)) {
+        out.push({
+          id,
+          name: id,
+          url: entry.serverUrl,
+          clientId: entry.clientInfo?.clientId ?? "",
+          hasTokens: Boolean(entry.tokens?.accessToken),
+          hasRefreshToken: Boolean(entry.tokens?.refreshToken),
+          expiresAt: legacyExpiresMs(entry.tokens?.expiresAt),
+          issuer: "",
+        })
+      }
+    }
+    return out
   }
 
   pending(name: string) {
@@ -386,23 +511,36 @@ export class RemoteOAuth {
 
   private mutate(
     id: string,
-    change: (current: Grant | undefined) => Grant | undefined,
-    opts?: { abort?: AbortSignal },
+    change: (current: Grant | undefined, raw: Record<string, unknown>) => Grant | undefined,
+    opts?: { abort?: AbortSignal; clearLegacy?: (raw: Record<string, unknown>) => string | undefined },
   ) {
     const task = this.mutations.then(async () => {
       if (this.stopped) throw new Error("MCP runtime stopped")
-      const all = this.all()
-      const previous = all[id]
-      const value = change(previous)
-      if (value) all[id] = value
-      else delete all[id]
+      const all = this.rawAll()
+      const previousRaw = all[id]
+      const previous = isGrant(previousRaw) ? previousRaw : undefined
+      const legacyKey = opts?.clearLegacy?.(all)
+      const previousLegacy = legacyKey && legacyKey !== id ? all[legacyKey] : undefined
+      const value = change(previous, all)
+      if (value) {
+        all[id] = value
+      } else {
+        delete all[id]
+      }
+      if (legacyKey && legacyKey !== id && isLegacyEntry(all[legacyKey])) {
+        delete all[legacyKey]
+      }
       await this.writeStore(Object.keys(all).length ? JSON.stringify(all) : undefined)
       // Roll back inside the same serialized turn so close() setting stopped cannot leave a cancelled grant behind.
       if (opts?.abort?.aborted && value) {
-        const latest = this.all()
-        if (latest[id]?.generation === value.generation) {
-          if (previous) latest[id] = previous
+        const latest = this.rawAll()
+        const latestAtId = latest[id]
+        if (isGrant(latestAtId) && latestAtId.generation === value.generation) {
+          if (previousRaw !== undefined) latest[id] = previousRaw
           else delete latest[id]
+          if (legacyKey && legacyKey !== id && previousLegacy !== undefined && !(legacyKey in latest)) {
+            latest[legacyKey] = previousLegacy
+          }
           await this.writeStore(Object.keys(latest).length ? JSON.stringify(latest) : undefined)
         }
         opts.abort.throwIfAborted()
@@ -417,18 +555,27 @@ export class RemoteOAuth {
     const id = key(name, config)
     this.invalid.delete(id)
     this.challenges.delete(id)
-    await this.mutate(id, () => undefined)
+    await this.mutate(id, () => undefined, {
+      clearLegacy: (raw) => {
+        const legacy = raw[name]
+        return isLegacyEntry(legacy) && (!legacy.serverUrl || legacy.serverUrl === config.url) ? name : undefined
+      },
+    })
   }
 
   async forgetByName(name: string) {
     this.cancel(name)
-    const ids = Object.entries(this.all())
-      .filter(([, grant]) => grant.name === name)
+    const raw = this.rawAll()
+    const ids = Object.entries(raw)
+      .filter(([, entry]) => isGrant(entry) && entry.name === name)
       .map(([id]) => id)
     for (const id of ids) {
       this.invalid.delete(id)
       this.challenges.delete(id)
       await this.mutate(id, () => undefined)
+    }
+    if (isLegacyEntry(raw[name])) {
+      await this.mutate(name, () => undefined)
     }
   }
 
@@ -465,7 +612,7 @@ export class RemoteOAuth {
       (resource.origin !== url.origin || !(url.pathname + "/").startsWith(resource.pathname.replace(/\/$/, "") + "/"))
     )
       throw new Error("Invalid OAuth resource")
-    if (stored) {
+    if (stored && !stored.legacy) {
       // The SDK swallows RFC 9728 fetch failures and falls back to the server root; do not revoke a grant on transient PRM unavailability.
       if (stored.resource && !resourceMetadata) throw new Error("OAuth resource metadata unavailable")
       if (
@@ -656,7 +803,10 @@ export class RemoteOAuth {
         )
         return saved
       },
-      { abort: signal },
+      {
+        abort: signal,
+        clearLegacy: (raw) => (isLegacyEntry(raw[prepared.name]) ? prepared.name : undefined),
+      },
     )
     this.invalid.delete(id)
     this.challenges.delete(id)
@@ -719,8 +869,8 @@ export class RemoteOAuth {
     if (!current || current.generation !== grant.generation) throw new LoginRequired()
     if (current.tokens.access_token !== grant.tokens.access_token) return current
     try {
-      if (!grant.tokens.refresh_token) throw new LoginRequired()
-      const { issuer, metadata, resource, fetchFn } = await this.discover(name, config, undefined, grant)
+      if (!grant.tokens.refresh_token || !grant.client.client_id) throw new LoginRequired()
+      const { issuer, metadata, resource, fetchFn, metadataUrl } = await this.discover(name, config, undefined, grant)
       const tokens = await sdk.refreshAuthorization(issuer, {
         metadata,
         resource,
@@ -728,23 +878,54 @@ export class RemoteOAuth {
         clientInformation: grant.client,
         refreshToken: grant.tokens.refresh_token,
       })
-      const next = withTokens(grant, tokens)
-      await this.mutate(id, (latest) => {
-        if (latest?.generation !== grant.generation || latest.tokens.refresh_token !== grant.tokens.refresh_token)
-          throw new LoginRequired()
-        return next
-      })
+      const next = withTokens(
+        {
+          ...grant,
+          name: grant.name ?? name,
+          url: grant.url ?? config.url,
+          issuer: issuer.href,
+          endpoint: metadata.token_endpoint,
+          resource: resource?.href,
+          metadataUrl: metadataUrl ?? grant.metadataUrl,
+        },
+        tokens,
+      )
+      await this.mutate(
+        id,
+        (latest, raw) => {
+          const active = latest ?? this.grantFrom(raw, name, config)
+          if (active?.generation !== grant.generation || active.tokens.refresh_token !== grant.tokens.refresh_token)
+            throw new LoginRequired()
+          return next
+        },
+        {
+          clearLegacy: (raw) => (grant.legacy && isLegacyEntry(raw[name]) ? name : undefined),
+        },
+      )
       return next
     } catch (error) {
       const code = (error as { errorCode?: string }).errorCode ?? ""
       if (!(error instanceof LoginRequired) && !TERMINAL_REFRESH_ERRORS.has(code))
         throw new Error("OAuth refresh unavailable", { cause: error })
-      await this.mutate(id, (latest) => {
-        if (latest?.generation !== grant.generation || latest.tokens.access_token !== grant.tokens.access_token)
-          return latest
-        this.invalid.add(id)
-        return undefined
-      })
+      await this.mutate(
+        id,
+        (latest, raw) => {
+          const active = latest ?? this.grantFrom(raw, name, config)
+          if (active?.generation !== grant.generation || active.tokens.access_token !== grant.tokens.access_token)
+            return latest
+          this.invalid.add(id)
+          return undefined
+        },
+        {
+          clearLegacy: (raw) => {
+            if (!grant.legacy || isGrant(raw[id]) || !isLegacyEntry(raw[name])) return undefined
+            const active = projectLegacyGrant(name, config, raw[name])
+            return active?.generation === grant.generation && active.tokens.access_token === grant.tokens.access_token
+              ? name
+              : undefined
+          },
+        },
+      )
       throw new LoginRequired()
     }
   }
