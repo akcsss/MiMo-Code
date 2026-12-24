@@ -100,7 +100,26 @@ test("loopback PKCE, rotation, concurrent refresh, revocation and stale callback
     const oldTransport = restarted.transport("example", config)
     await restarted.configurationChanged("example", config, { ...config, url: server.url.origin + "/other" })
     expect(restarted.authorized("example", config)).toBe(false)
+    const staleCallback = callback
+    let verifiedStale = false
+    const defaultOpen = (link: string) => {
+      const params = new URL(link).searchParams
+      expect(params.get("client_id")).toBe("https://example.org/client.json")
+      expect(params.get("code_challenge_method")).toBe("S256")
+      expect(params.get("scope")).toBe("mcp")
+      challenge = params.get("code_challenge")!
+      callback = params.get("redirect_uri") + "?code=test&state=" + params.get("state")
+      return fetch(callback)
+    }
+    host.open = async (link) => {
+      if (!verifiedStale) {
+        verifiedStale = true
+        expect((await fetch(staleCallback)).status).toBe(400)
+      }
+      await defaultOpen(link)
+    }
     await restarted.login("example", config, "auto")
+    expect(verifiedStale).toBe(true)
     await expect(oldTransport(config.url)).rejects.toThrow()
     expect(calls).toBe(3)
     await restarted.forget("example", config)
@@ -111,6 +130,177 @@ test("loopback PKCE, rotation, concurrent refresh, revocation and stale callback
     expect(restarted.authorized("example", config)).toBe(false)
   } finally {
     await McpOAuthCallback.stop()
-    server.stop(true)
+    await server.stop(true)
+  }
+})
+
+test("unauthenticated redirects, notifications/initialized retry, PRM outage resilience, close rollback, cancel+retry and reopen failure", async () => {
+  let prmOutage = false
+  let refreshError: string | undefined
+  let tokenCount = 0
+  let initializedCalls = 0
+  let stored: string | undefined
+  let writeGate: PromiseWithResolvers<void> | undefined
+  let writeStarted: PromiseWithResolvers<void> | undefined
+
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const u = new URL(req.url)
+      if (u.pathname === "/public") return Response.redirect(u.origin + "/public/", 302)
+      if (u.pathname === "/public/") return new Response("ok", { status: 200 })
+      if (u.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        if (prmOutage) return new Response(null, { status: 503 })
+        return Response.json({
+          resource: u.origin + "/mcp",
+          authorization_servers: [u.origin],
+          scopes_supported: ["mcp"],
+        })
+      }
+      if (u.pathname === "/.well-known/oauth-authorization-server")
+        return Response.json({
+          issuer: u.origin,
+          authorization_endpoint: u.origin + "/auth",
+          token_endpoint: u.origin + "/token",
+          client_id_metadata_document_supported: true,
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+        })
+      if (u.pathname === "/token") {
+        const data = new URLSearchParams(await req.text())
+        if (data.get("grant_type") === "refresh_token") {
+          if (refreshError) return Response.json({ error: refreshError }, { status: 400 })
+          tokenCount++
+          return Response.json({
+            access_token: "fresh-" + tokenCount,
+            token_type: "Bearer",
+            expires_in: 3600,
+            refresh_token: "refresh-" + tokenCount,
+          })
+        }
+        tokenCount++
+        return Response.json({
+          access_token: "initial-" + tokenCount,
+          refresh_token: "refresh-" + tokenCount,
+          expires_in: 3600,
+          token_type: "Bearer",
+        })
+      }
+      if (u.pathname === "/mcp") {
+        const body = await req.text()
+        let method: string | undefined
+        try {
+          method = JSON.parse(body).method
+        } catch {}
+        if (method === "notifications/initialized") {
+          initializedCalls++
+          if (req.headers.get("authorization") === "Bearer initial-1") return new Response(null, { status: 401 })
+          return new Response(null, { status: 202 })
+        }
+        return new Response(null, { status: 401 })
+      }
+      return new Response(null, { status: 404 })
+    },
+  })
+
+  const config = { type: "remote" as const, url: server.url.origin + "/mcp" }
+  const publicConfig = { type: "remote" as const, url: server.url.origin + "/public" }
+  let openFn = async (link: string) => {
+    const params = new URL(link).searchParams
+    await fetch(params.get("redirect_uri") + "?code=ok&state=" + params.get("state"))
+  }
+  const host: OAuthHost = {
+    clientMetadataUrl: "https://example.org/client.json",
+    read: () => stored,
+    write: async (value) => {
+      writeStarted?.resolve()
+      if (writeGate) await writeGate.promise
+      stored = value
+    },
+    open: (link) => openFn(link),
+  }
+
+  try {
+    // Corrupt vault JSON does not crash state readers.
+    stored = "{not-json"
+    const manager = new RemoteOAuth(host)
+    expect(manager.authorized("example", config)).toBe(false)
+    expect(manager.generation("example", config)).toBeUndefined()
+    stored = undefined
+
+    // Unauthenticated non-OAuth remote transport follows HTTP redirects.
+    const publicRes = await manager.transport("public", publicConfig)(publicConfig.url)
+    expect(publicRes.status).toBe(200)
+    expect(await publicRes.text()).toBe("ok")
+
+    // 401 on notifications/initialized refreshes and retries; non-JSON POST does not throw SyntaxError or replay.
+    await manager.login("example", config, "auto")
+    const transport = manager.transport("example", config)
+    const initRes = await transport(config.url, {
+      method: "POST",
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    })
+    expect(initRes.status).toBe(202)
+    expect(initializedCalls).toBe(2)
+
+    await expect(transport(config.url, { method: "POST", body: "not-json" })).rejects.toThrow(
+      "OAuth refreshed. Retry the tool explicitly.",
+    )
+
+    // Transient PRM outage during refresh preserves the grant instead of marking it expired.
+    prmOutage = true
+    await expect(transport(config.url, { method: "GET" })).rejects.toThrow("OAuth refresh unavailable")
+    expect(manager.authorized("example", config)).toBe(true)
+    expect(manager.expired("example", config)).toBe(false)
+    prmOutage = false
+
+    // invalid_token during refresh clears the grant and marks it expired.
+    refreshError = "invalid_token"
+    await expect(transport(config.url, { method: "GET" })).rejects.toThrow("OAuth authentication required")
+    expect(manager.authorized("example", config)).toBe(false)
+    expect(manager.expired("example", config)).toBe(true)
+    refreshError = undefined
+
+    // reopen returns false on OS open error, and immediate cancel + retry succeeds without port conflict.
+    let releaseSecond = false
+    openFn = async (link) => {
+      if (!releaseSecond) {
+        releaseSecond = true
+        openFn = async () => {
+          throw new Error("OS refused browser")
+        }
+        expect(await manager.reopen("example")).toBe(false)
+        manager.cancel("example")
+        return
+      }
+      const params = new URL(link).searchParams
+      await fetch(params.get("redirect_uri") + "?code=ok&state=" + params.get("state"))
+    }
+    const cancelledLogin = manager.login("example", config, "auto").catch(() => "cancelled")
+    expect(await cancelledLogin).toBe("cancelled")
+    openFn = async (link) => {
+      const params = new URL(link).searchParams
+      await fetch(params.get("redirect_uri") + "?code=ok&state=" + params.get("state"))
+    }
+    await manager.login("example", config, "auto")
+    expect(manager.authorized("example", config)).toBe(true)
+
+    // close() while host.write() is in flight rolls back the cancelled grant even after stopped=true.
+    await manager.forget("example", config)
+    writeStarted = Promise.withResolvers<void>()
+    writeGate = Promise.withResolvers<void>()
+    const closingLogin = manager.login("example", config, "auto").catch(() => "aborted")
+    await writeStarted.promise
+    const closing = manager.close()
+    writeGate.resolve()
+    writeGate = undefined
+    writeStarted = undefined
+    await closing
+    expect(await closingLogin).toBe("aborted")
+    expect(stored).toBeUndefined()
+  } finally {
+    await McpOAuthCallback.stop()
+    await server.stop(true)
   }
 })

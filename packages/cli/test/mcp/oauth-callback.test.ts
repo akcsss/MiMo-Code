@@ -72,6 +72,8 @@ describe("OAuth callback navigation", () => {
     const pending = McpOAuthCallback.waitForCallback("pending", "example").catch(() => undefined)
     const navigation = { Origin: "null", "Sec-Fetch-Mode": "navigate" }
     expect((await send(valid, { Origin: "https://example.org" })).status).toBe(400)
+    expect((await send(valid, { "Sec-Fetch-Mode": "no-cors" })).status).toBe(400)
+    expect((await send(valid, { "Sec-Fetch-Mode": "cors" })).status).toBe(400)
     expect((await send(valid, { ...navigation, "Sec-Fetch-Mode": "cors" })).status).toBe(400)
     expect((await send(valid, { ...navigation, "Sec-Fetch-Mode": "no-cors" })).status).toBe(400)
     expect((await send(valid, { Host: "example.org" })).status).toBe(400)
@@ -96,5 +98,13 @@ describe("OAuth callback navigation", () => {
     expect((await send(decline)).status).toBe(200)
     expect(await denied).toBe("Authorization denied")
     expect((await send(decline)).status).toBe(400)
+  })
+
+  test("serializes stop and immediate restart without port-in-use errors", async () => {
+    await McpOAuthCallback.ensureRunning(redirect)
+    const stopping = McpOAuthCallback.stop()
+    const restarting = McpOAuthCallback.ensureRunning(redirect)
+    await Promise.all([stopping, restarting])
+    expect(McpOAuthCallback.isRunning()).toBe(true)
   })
 })

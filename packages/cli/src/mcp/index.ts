@@ -604,12 +604,24 @@ export const layer = Layer.effect(
       }
 
       const generation = remote?.generation(key, mcp)
+      let loginRequired: LoginRequired | undefined
+      const remoteFetch = remote?.transport(key, mcp)
+      const guardedFetch = remoteFetch
+        ? async (input: string | URL, init?: RequestInit) => {
+            try {
+              return await remoteFetch(input, init)
+            } catch (error) {
+              if (error instanceof LoginRequired) loginRequired = error
+              throw error
+            }
+          }
+        : undefined
       const transports: Array<{ name: string; transport: TransportWithAuth }> = [
         {
           name: "StreamableHTTP",
           transport: new StreamableHTTPClientTransport(new URL(mcp.url), {
             authProvider,
-            fetch: remote?.transport(key, mcp),
+            fetch: guardedFetch,
             requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
           }),
         },
@@ -617,7 +629,7 @@ export const layer = Layer.effect(
           name: "SSE",
           transport: new SSEClientTransport(new URL(mcp.url), {
             authProvider,
-            fetch: remote?.transport(key, mcp),
+            fetch: guardedFetch,
             requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
           }),
         },
@@ -627,13 +639,15 @@ export const layer = Layer.effect(
       let lastStatus: Status | undefined
 
       for (const { name, transport } of transports) {
+        loginRequired = undefined
         const result = yield* connectTransport(transport, connectTimeout).pipe(
           Effect.map((client) => ({ client, transportName: name })),
           Effect.catch((error) => {
             const lastError = error instanceof Error ? error : new Error(String(error))
-            if (error instanceof LoginRequired) {
-              lastStatus = error.missing
-                ? { status: "needs_client_registration", error: error.message }
+            const loginErr = error instanceof LoginRequired ? error : loginRequired
+            if (loginErr) {
+              lastStatus = loginErr.missing
+                ? { status: "needs_client_registration", error: loginErr.message }
                 : { status: "needs_auth", expired: remote?.expired(key, mcp) }
               return Effect.succeed(undefined)
             }
@@ -1110,6 +1124,33 @@ export const layer = Layer.effect(
       return s.status[name]
     })
 
+    const isClientGrantStale = (name: string, client: MCPClient, entry: ConfigMCP.Info | undefined) => {
+      const generation = grantGenerations.get(client)
+      if (!generation) return false
+      return !entry || !allowsOAuth(entry) || generation !== HostMcp.oauth?.generation(name, entry)
+    }
+
+    const effectiveStatus = (
+      s: State,
+      key: string,
+      mcp: ConfigMCP.Info,
+      owned: Record<string, ConfigMCP.Info>,
+    ): Status => {
+      const current = s.status[key] ?? { status: "disabled" }
+      const oauth = HostMcp.oauth
+      if (oauth && allowsOAuth(mcp) && !owned[key] && current.status !== "disabled") {
+        if (oauth.expired(key, mcp)) {
+          return { status: "needs_auth", expired: true }
+        }
+        const client = s.clients[key]
+        const generation = client && grantGenerations.get(client)
+        if (current.status === "connected" && generation) {
+          return generation === oauth.generation(key, mcp) ? { ...current, oauth: true } : { status: "needs_auth" }
+        }
+      }
+      return current
+    }
+
     const status = Effect.fn("MCP.status")(function* () {
       const s = yield* getState()
       yield* refreshHost(s)
@@ -1121,22 +1162,7 @@ export const layer = Layer.effect(
 
       for (const [key, mcp] of Object.entries(config)) {
         if (!isMcpConfigured(mcp)) continue
-        const current = s.status[key] ?? { status: "disabled" }
-        const oauth = HostMcp.oauth
-        if (oauth && allowsOAuth(mcp) && !owned[key] && current.status !== "disabled") {
-          if (oauth.expired(key, mcp)) {
-            result[key] = { status: "needs_auth", expired: true }
-            continue
-          }
-          const client = s.clients[key]
-          const generation = client && grantGenerations.get(client)
-          if (current.status === "connected" && generation) {
-            result[key] =
-              generation === oauth.generation(key, mcp) ? { ...current, oauth: true } : { status: "needs_auth" }
-            continue
-          }
-        }
-        result[key] = current
+        result[key] = effectiveStatus(s, key, mcp, owned)
       }
 
       return result
@@ -1279,12 +1305,7 @@ export const layer = Layer.effect(
       for (const [clientName, client] of connectedClients) {
         const mcpConfig = config[clientName]
         const entry = mcpConfig && isMcpConfigured(mcpConfig) ? mcpConfig : undefined
-        const generation = grantGenerations.get(client)
-        if (
-          generation &&
-          (!entry || !allowsOAuth(entry) || generation !== HostMcp.oauth?.generation(clientName, entry))
-        )
-          continue
+        if (isClientGrantStale(clientName, client, entry)) continue
         const listed = s.defs[clientName]
         if (!listed) {
           log.warn("missing cached tools for connected server", { clientName })
@@ -1322,12 +1343,13 @@ export const layer = Layer.effect(
     const readiness = Effect.fn("MCP.readiness")(function* () {
       const s = yield* InstanceState.get(state)
       const cfg = yield* cfgSvc.get()
-      const config = { ...cfg.mcp, ...s.added, ...HostMcp.get() }
-      const configuredKeys = Object.entries(config)
-        .filter(([, mcp]) => isMcpConfigured(mcp))
-        .map(([key]) => key)
-      const servers = configuredKeys.map((name) => {
-        const current = s.status[name] ?? { status: "disabled" as const }
+      const owned = HostMcp.get()
+      const config = { ...cfg.mcp, ...s.added, ...owned }
+      const configuredEntries = Object.entries(config).filter((entry): entry is [string, ConfigMCP.Info] =>
+        isMcpConfigured(entry[1]),
+      )
+      const servers = configuredEntries.map(([name, mcp]) => {
+        const current = effectiveStatus(s, name, mcp, owned)
         const listed = s.defs[name] ?? []
         const tools =
           current.status === "connected"
@@ -1346,15 +1368,21 @@ export const layer = Layer.effect(
           ...(tools ? { tools } : {}),
         }
       })
-      return { configured: configuredKeys.length > 0, servers }
+      return { configured: configuredEntries.length > 0, servers }
     })
 
     function collectFromConnected<T extends { name: string }>(
       s: State,
+      config: Record<string, McpEntry>,
       listFn: (c: Client) => Promise<T[]>,
       label: string,
     ) {
-      const connected = Object.entries(s.clients).filter(([name]) => s.status[name]?.status === "connected")
+      const connected = Object.entries(s.clients).filter(([name, client]) => {
+        if (s.status[name]?.status !== "connected") return false
+        const mcpConfig = config[name]
+        const entry = mcpConfig && isMcpConfigured(mcpConfig) ? mcpConfig : undefined
+        return !isClientGrantStale(name, client, entry)
+      })
       const releases = connected.map(([, client]) => client.retain())
       return Effect.forEach(
         connected,
@@ -1374,13 +1402,17 @@ export const layer = Layer.effect(
     const prompts = Effect.fn("MCP.prompts")(function* () {
       const s = yield* getState()
       yield* refreshHost(s)
-      return yield* collectFromConnected(s, (c) => c.listPrompts().then((r) => r.prompts), "prompts")
+      const cfg = yield* cfgSvc.get()
+      const config = { ...cfg.mcp, ...s.added, ...HostMcp.get() }
+      return yield* collectFromConnected(s, config, (c) => c.listPrompts().then((r) => r.prompts), "prompts")
     })
 
     const resources = Effect.fn("MCP.resources")(function* () {
       const s = yield* getState()
       yield* refreshHost(s)
-      return yield* collectFromConnected(s, (c) => c.listResources().then((r) => r.resources), "resources")
+      const cfg = yield* cfgSvc.get()
+      const config = { ...cfg.mcp, ...s.added, ...HostMcp.get() }
+      return yield* collectFromConnected(s, config, (c) => c.listResources().then((r) => r.resources), "resources")
     })
 
     const withClient = Effect.fnUntraced(function* <A>(
@@ -1394,6 +1426,11 @@ export const layer = Layer.effect(
       const client = s.clients[clientName]
       if (!client) {
         log.warn(`client not found for ${label}`, { clientName })
+        return undefined
+      }
+      const resolved = yield* getMcpConfig(clientName)
+      if (isClientGrantStale(clientName, client, resolved?.mcp)) {
+        log.warn(`client grant is stale for ${label}`, { clientName })
         return undefined
       }
       const release = client.retain()
@@ -1448,6 +1485,9 @@ export const layer = Layer.effect(
       const hostRevisionAtStart = resolved.hostOwned ? HostMcp.revisionOf(mcpName) : undefined
       if (mcpConfig.type !== "remote") throw new Error(`MCP server ${mcpName} is not a remote server`)
       if (mcpConfig.oauth === false) throw new Error(`MCP server ${mcpName} has OAuth explicitly disabled`)
+      if (HostMcp.oauth && !resolved.hostOwned && allowsOAuth(mcpConfig)) {
+        throw new Error(`MCP server ${mcpName} uses host-managed OAuth; use /auth/authenticate`)
+      }
 
       // OAuth config is optional - if not provided, we'll use auto-discovery
       const oauthConfig = typeof mcpConfig.oauth === "object" ? mcpConfig.oauth : undefined
@@ -1545,7 +1585,19 @@ export const layer = Layer.effect(
       const s = yield* InstanceState.get(state)
       const name = s.incidents.get(session)
       if (!name) return
-      if (name === dismiss || s.status[name]?.status !== "needs_auth") {
+      const cfg = yield* cfgSvc.get()
+      const hostEntry = HostMcp.get()[name]
+      const entry = hostEntry ?? s.added[name] ?? cfg.mcp?.[name]
+      if (
+        name === dismiss ||
+        s.status[name]?.status !== "needs_auth" ||
+        (HostMcp.oauth &&
+          (hostEntry != null ||
+            !entry ||
+            !isMcpConfigured(entry) ||
+            !allowsOAuth(entry) ||
+            !HostMcp.oauth.expired(name, entry)))
+      ) {
         s.incidents.delete(session)
         return
       }
@@ -1558,18 +1610,42 @@ export const layer = Layer.effect(
         if (!resolved || resolved.hostOwned || !allowsOAuth(resolved.mcp) || resolved.mcp.enabled === false)
           return { status: "failed", error: "OAuth is unavailable" } as Status
         const config = resolved.mcp
-        const login = yield* Effect.tryPromise({ try: () => oauth.login(mcpName, config, mode), catch: (e) => e }).pipe(
+        const controller = new AbortController()
+        const loginPromise = oauth.login(mcpName, config, mode, controller.signal)
+        const login = yield* Effect.tryPromise({
+          try: () => loginPromise,
+          catch: (e) => e,
+        }).pipe(
+          Effect.onInterrupt(() =>
+            Effect.promise(async () => {
+              controller.abort()
+              await loginPromise.catch(() => {})
+            }),
+          ),
           Effect.result,
         )
         if (login._tag === "Failure") {
           if (login.failure instanceof LoginRequired && login.failure.missing)
             return { status: "needs_client_registration", error: login.failure.message } as Status
+          log.warn("oauth login failed", {
+            mcpName,
+            reason: ConfigMCP.redactString(
+              login.failure instanceof Error ? login.failure.message : String(login.failure),
+            ),
+          })
           return { status: "failed", error: "OAuth login did not complete" } as Status
         }
         const current = yield* getMcpConfig(mcpName)
-        if (current?.hostOwned || JSON.stringify(current?.mcp) !== JSON.stringify(config))
+        if (current?.hostOwned || JSON.stringify(current?.mcp) !== JSON.stringify(config)) {
+          yield* Effect.promise(() => oauth.forget(mcpName, config)).pipe(Effect.ignore)
           return { status: "failed", error: "OAuth configuration changed" } as Status
-        return yield* createAndStore(mcpName, config, undefined, { fromHost: false })
+        }
+        const nextStatus = yield* createAndStore(mcpName, config, undefined, { fromHost: false })
+        if (nextStatus.status === "connected") {
+          const s = yield* getState()
+          return effectiveStatus(s, mcpName, config, HostMcp.get())
+        }
+        return nextStatus
       }
       const result = yield* startAuthInternal(mcpName)
       if (result.kind === "connected") {
@@ -1675,6 +1751,9 @@ export const layer = Layer.effect(
         yield* Effect.promise(() => oauth.forget(mcpName, config))
         yield* disconnect(mcpName)
         const s = yield* getState()
+        for (const [session, incident] of s.incidents) {
+          if (incident === mcpName) s.incidents.delete(session)
+        }
         s.status[mcpName] = { status: "needs_auth" }
         return
       }
@@ -1693,11 +1772,24 @@ export const layer = Layer.effect(
     })
 
     const hasStoredTokens = Effect.fn("MCP.hasStoredTokens")(function* (mcpName: string) {
+      if (HostMcp.oauth) {
+        const resolved = yield* getMcpConfig(mcpName)
+        if (resolved && !resolved.hostOwned && allowsOAuth(resolved.mcp)) {
+          return HostMcp.oauth.authorized(mcpName, resolved.mcp)
+        }
+      }
       const entry = yield* auth.get(mcpName)
       return !!entry?.tokens
     })
 
     const getAuthStatus = Effect.fn("MCP.getAuthStatus")(function* (mcpName: string) {
+      if (HostMcp.oauth) {
+        const resolved = yield* getMcpConfig(mcpName)
+        if (resolved && !resolved.hostOwned && allowsOAuth(resolved.mcp)) {
+          if (HostMcp.oauth.expired(mcpName, resolved.mcp)) return "expired" as AuthStatus
+          return (HostMcp.oauth.authorized(mcpName, resolved.mcp) ? "authenticated" : "not_authenticated") as AuthStatus
+        }
+      }
       const entry = yield* auth.get(mcpName)
       if (!entry?.tokens) return "not_authenticated" as AuthStatus
       const expired = yield* auth.isTokenExpired(mcpName)

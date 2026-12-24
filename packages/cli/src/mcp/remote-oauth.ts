@@ -2,8 +2,25 @@ import { createHash, randomBytes } from "node:crypto"
 import * as sdk from "@modelcontextprotocol/sdk/client/auth.js"
 import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js"
 import type { ConfigMCP } from "../config/mcp"
+import { Log } from "../util"
 import { McpOAuthCallback } from "./oauth-callback"
 import { OAUTH_CALLBACK_PORT, OAUTH_CALLBACK_PATH } from "./oauth-provider"
+
+const log = Log.create({ service: "mcp.remote-oauth" })
+const TERMINAL_REFRESH_ERRORS = new Set([
+  "invalid_grant",
+  "invalid_client",
+  "unauthorized_client",
+  "invalid_token",
+  "access_denied",
+])
+const RETRYABLE_POST_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "tools/list",
+  "resources/list",
+  "prompts/list",
+])
 
 export interface OAuthHost {
   clientMetadataUrl?: string
@@ -80,7 +97,15 @@ export class RemoteOAuth {
   constructor(private host: OAuthHost) {}
 
   private all(): Record<string, Grant> {
-    return JSON.parse(this.host.read() ?? "{}")
+    const raw = this.host.read()
+    if (!raw) return {}
+    try {
+      const parsed = JSON.parse(raw)
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, Grant>) : {}
+    } catch {
+      log.warn("ignoring unreadable oauth credential store")
+      return {}
+    }
   }
   async configurationChanged(name: string, previous: Remote, next?: Remote) {
     if (previous.type !== "remote" || !enabled(previous)) return
@@ -109,8 +134,16 @@ export class RemoteOAuth {
   async reopen(name: string) {
     const url = this.attempts.get(name)?.url
     if (!url) return false
-    await this.host.open(url)
-    return true
+    try {
+      await this.host.open(url)
+      return true
+    } catch (error) {
+      log.warn("failed to reopen oauth browser", {
+        name,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return false
+    }
   }
   cancel(name: string) {
     const attempt = this.attempts.get(name)
@@ -119,19 +152,35 @@ export class RemoteOAuth {
     attempt.signal.abort()
     McpOAuthCallback.cancelPending(name)
   }
-  close() {
+  async close() {
     this.stopped = true
     for (const name of this.attempts.keys()) this.cancel(name)
-    return McpOAuthCallback.stop()
+    await McpOAuthCallback.stop()
+    await this.mutations
   }
-  private mutate(id: string, change: (current: Grant | undefined) => Grant | undefined) {
+  private mutate(
+    id: string,
+    change: (current: Grant | undefined) => Grant | undefined,
+    opts?: { abort?: AbortSignal },
+  ) {
     const task = this.mutations.then(async () => {
       if (this.stopped) throw new Error("MCP runtime stopped")
       const all = this.all()
-      const value = change(all[id])
+      const previous = all[id]
+      const value = change(previous)
       if (value) all[id] = value
       else delete all[id]
       await this.host.write(Object.keys(all).length ? JSON.stringify(all) : undefined)
+      // Roll back inside the same serialized turn so close() setting stopped cannot leave a cancelled grant behind.
+      if (opts?.abort?.aborted && value) {
+        const latest = this.all()
+        if (latest[id]?.generation === value.generation) {
+          if (previous) latest[id] = previous
+          else delete latest[id]
+          await this.host.write(Object.keys(latest).length ? JSON.stringify(latest) : undefined)
+        }
+        opts.abort.throwIfAborted()
+      }
     })
     this.mutations = task.catch(() => {})
     return task
@@ -175,21 +224,28 @@ export class RemoteOAuth {
       (resource.origin !== url.origin || !(url.pathname + "/").startsWith(resource.pathname.replace(/\/$/, "") + "/"))
     )
       throw new Error("Invalid OAuth resource")
-    if (
-      stored &&
-      (stored.issuer !== issuer.href ||
+    if (stored) {
+      // The SDK swallows RFC 9728 fetch failures and falls back to the server root; do not revoke a grant on transient PRM unavailability.
+      if (stored.resource && !resourceMetadata) throw new Error("OAuth resource metadata unavailable")
+      if (
+        stored.issuer !== issuer.href ||
         stored.endpoint !== metadata.token_endpoint ||
-        stored.resource !== resource?.href)
-    )
-      throw new LoginRequired()
+        stored.resource !== resource?.href
+      )
+        throw new LoginRequired()
+    }
     const scope = (config.oauth || {}).scope || challenge?.scope || resourceMetadata?.scopes_supported?.join(" ")
     return { issuer, metadata, resource, scope, fetchFn, metadataUrl: resourceMetadataUrl?.href }
   }
 
-  async login(name: string, config: Remote, mode: Registration) {
-    if (this.stopped || this.attempts.size) throw new Error("OAuth login is unavailable")
+  async login(name: string, config: Remote, mode: Registration, externalSignal?: AbortSignal) {
+    if (this.stopped || this.attempts.size || externalSignal?.aborted) throw new Error("OAuth login is unavailable")
     const attempt: Attempt = { signal: new AbortController() }
     const signal = attempt.signal.signal
+    const onExternalAbort = () => {
+      if (this.attempts.get(name) === attempt) this.cancel(name)
+    }
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true })
     this.attempts.set(name, attempt)
     try {
       const { issuer, metadata, resource, scope, fetchFn, metadataUrl } = await this.discover(name, config, signal)
@@ -261,27 +317,29 @@ export class RemoteOAuth {
       })
       const id = key(name, config)
       const generation = randomBytes(16).toString("hex")
-      await this.mutate(id, () => {
-        signal.throwIfAborted()
-        return withTokens(
-          {
-            client,
+      await this.mutate(
+        id,
+        () => {
+          signal.throwIfAborted()
+          return withTokens(
+            {
+              client,
+              tokens,
+              generation,
+              issuer: issuer.href,
+              endpoint: metadata.token_endpoint,
+              resource: resource?.href,
+              metadataUrl,
+            },
             tokens,
-            generation,
-            issuer: issuer.href,
-            endpoint: metadata.token_endpoint,
-            resource: resource?.href,
-            metadataUrl,
-          },
-          tokens,
-        )
-      })
-      if (signal.aborted) {
-        await this.mutate(id, (current) => (current?.generation === generation ? undefined : current))
-        signal.throwIfAborted()
-      }
+          )
+        },
+        { abort: signal },
+      )
       this.invalid.delete(id)
+      this.challenges.delete(id)
     } finally {
+      externalSignal?.removeEventListener("abort", onExternalAbort)
       if (this.attempts.get(name) === attempt) this.cancel(name)
       // Release the loopback port for the next desktop or plugin login.
       if (!this.attempts.size) await McpOAuthCallback.stop()
@@ -320,13 +378,9 @@ export class RemoteOAuth {
       })
       return next
     } catch (error) {
-      if (
-        !(error instanceof LoginRequired) &&
-        !["invalid_grant", "invalid_client", "unauthorized_client"].includes(
-          (error as { errorCode?: string }).errorCode ?? "",
-        )
-      )
-        throw new Error("OAuth refresh unavailable")
+      const code = (error as { errorCode?: string }).errorCode ?? ""
+      if (!(error instanceof LoginRequired) && !TERMINAL_REFRESH_ERRORS.has(code))
+        throw new Error("OAuth refresh unavailable", { cause: error })
       await this.mutate(id, (latest) => {
         if (latest?.generation !== grant.generation || latest.tokens.access_token !== grant.tokens.access_token)
           return latest
@@ -352,11 +406,20 @@ export class RemoteOAuth {
           if (new URL(input).origin !== new URL(config.url).origin) throw new Error("Invalid MCP origin")
           headers.set("Authorization", "Bearer " + active.tokens.access_token)
         }
-        return fetch(input, { ...init, headers, redirect: "error" })
+        return fetch(input, { ...init, headers, redirect: active ? "error" : (init?.redirect ?? "follow") })
       }
       const response = await send(grant)
       if (response.status !== 401) return response
-      this.challenges.set(id, sdk.extractWWWAuthenticateParams(response))
+      const challenge = sdk.extractWWWAuthenticateParams(response)
+      if (challenge.resourceMetadataUrl || challenge.scope) {
+        const prev = this.challenges.get(id)
+        this.challenges.set(id, {
+          ...prev,
+          ...(challenge.resourceMetadataUrl ? { resourceMetadataUrl: challenge.resourceMetadataUrl } : {}),
+          ...(challenge.scope ? { scope: challenge.scope } : {}),
+          ...(challenge.error ? { error: challenge.error } : {}),
+        })
+      }
       await response.body?.cancel()
       if (!grant) {
         if (this.invalid.has(id)) throw new LoginRequired()
@@ -371,9 +434,15 @@ export class RemoteOAuth {
       }
       const next = await this.refresh(name, config, grant)
       // Never repeat a tool invocation, even if an upstream server rejected it with 401.
-      if (init?.method === "POST") {
-        const request = typeof init.body === "string" ? JSON.parse(init.body) : undefined
-        if (!["initialize", "tools/list", "resources/list", "prompts/list"].includes(request?.method))
+      if ((init?.method ?? "GET").toUpperCase() === "POST") {
+        let method: string | undefined
+        if (typeof init?.body === "string") {
+          try {
+            const parsed = JSON.parse(init.body)
+            if (parsed && typeof parsed === "object" && typeof parsed.method === "string") method = parsed.method
+          } catch {}
+        }
+        if (!method || !RETRYABLE_POST_METHODS.has(method))
           throw new Error("OAuth refreshed. Retry the tool explicitly.")
       }
       const retried = await send(next)

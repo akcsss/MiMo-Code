@@ -66,12 +66,22 @@ interface PendingAuth {
 }
 
 let server: ReturnType<typeof createServer> | undefined
+let lifecycle: Promise<void> = Promise.resolve()
 const pendingAuths = new Map<string, PendingAuth>()
 // Reverse index: mcpName → oauthState, so cancelPending(mcpName) can
 // find the right entry in pendingAuths (which is keyed by oauthState).
 const mcpNameToState = new Map<string, string>()
 
 const CALLBACK_TIMEOUT_MS = 5 * 60 * 1000 // 5 minutes
+
+function enqueue<T>(fn: () => Promise<T>): Promise<T> {
+  const next = lifecycle.then(fn, fn)
+  lifecycle = next.then(
+    () => {},
+    () => {},
+  )
+  return next
+}
 
 function cleanupStateIndex(oauthState: string) {
   for (const [name, state] of mcpNameToState) {
@@ -87,6 +97,7 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
 
   res.setHeader("Cache-Control", "no-store")
   res.setHeader("Referrer-Policy", "no-referrer")
+  res.setHeader("Connection", "close")
   if (
     req.method !== "GET" ||
     ![`127.0.0.1:${currentPort}`, `localhost:${currentPort}`].includes(req.headers.host ?? "")
@@ -105,7 +116,8 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
   const origin = req.headers.origin
   const mode = req.headers["sec-fetch-mode"]
   if (
-    (origin != null && (origin !== "null" || (mode != null && mode !== "navigate"))) ||
+    (origin != null && origin !== "null") ||
+    (mode != null && mode !== "navigate") ||
     url.searchParams.getAll("state").length > 1 ||
     url.searchParams.getAll("code").length > 1 ||
     url.searchParams.getAll("error").length > 1 ||
@@ -162,35 +174,57 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
   res.end(HTML_SUCCESS)
 }
 
-export async function ensureRunning(redirectUri?: string): Promise<void> {
-  // Parse the redirect URI to get port and path (uses defaults if not provided)
-  const { port, path } = parseRedirectUri(redirectUri)
-
-  // If server is running on a different port/path, stop it first
-  if (server && (currentPort !== port || currentPath !== path)) {
-    log.info("stopping oauth callback server to reconfigure", { oldPort: currentPort, newPort: port })
-    await stop()
-  }
-
-  if (server) return
-
-  const running = await isPortInUse(port)
-  if (running) {
-    throw new Error("OAuth callback port is in use")
-  }
-
-  currentPort = port
-  currentPath = path
-
-  server = createServer(handleRequest)
-  await new Promise<void>((resolve, reject) => {
-    server!.listen(currentPort, "127.0.0.1", () => {
-      log.info("oauth callback server started", { port: currentPort, path: currentPath })
-      resolve()
+async function stopLocked(): Promise<void> {
+  if (server) {
+    const current = server
+    server = undefined
+    await new Promise<void>((resolve) => {
+      current.close(() => resolve())
+      current.closeAllConnections?.()
     })
-    server!.once("error", (err) => {
-      server = undefined
-      reject(err)
+    log.info("oauth callback server stopped")
+  }
+
+  for (const [_name, pending] of pendingAuths) {
+    clearTimeout(pending.timeout)
+    pending.reject(new Error("OAuth callback server stopped"))
+  }
+  pendingAuths.clear()
+  mcpNameToState.clear()
+}
+
+export function ensureRunning(redirectUri?: string): Promise<void> {
+  return enqueue(async () => {
+    // Parse the redirect URI to get port and path (uses defaults if not provided)
+    const { port, path } = parseRedirectUri(redirectUri)
+
+    // If server is running on a different port/path, stop it first
+    if (server && (currentPort !== port || currentPath !== path)) {
+      log.info("stopping oauth callback server to reconfigure", { oldPort: currentPort, newPort: port })
+      await stopLocked()
+    }
+
+    if (server) return
+
+    const running = await isPortInUse(port)
+    if (running) {
+      throw new Error("OAuth callback port is in use")
+    }
+
+    currentPort = port
+    currentPath = path
+
+    const created = createServer(handleRequest)
+    server = created
+    await new Promise<void>((resolve, reject) => {
+      created.listen(currentPort, "127.0.0.1", () => {
+        log.info("oauth callback server started", { port: currentPort, path: currentPath })
+        resolve()
+      })
+      created.once("error", (err) => {
+        if (server === created) server = undefined
+        reject(err)
+      })
     })
   })
 }
@@ -236,20 +270,8 @@ export async function isPortInUse(port: number = OAUTH_CALLBACK_PORT): Promise<b
   })
 }
 
-export async function stop(): Promise<void> {
-  if (server) {
-    const current = server
-    server = undefined
-    await new Promise<void>((resolve) => current.close(() => resolve()))
-    log.info("oauth callback server stopped")
-  }
-
-  for (const [_name, pending] of pendingAuths) {
-    clearTimeout(pending.timeout)
-    pending.reject(new Error("OAuth callback server stopped"))
-  }
-  pendingAuths.clear()
-  mcpNameToState.clear()
+export function stop(): Promise<void> {
+  return enqueue(stopLocked)
 }
 
 export function isRunning(): boolean {

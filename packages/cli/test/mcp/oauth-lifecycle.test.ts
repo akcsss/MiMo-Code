@@ -1,5 +1,5 @@
 import { expect, spyOn } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Effect, Fiber, Layer } from "effect"
 import { MCP } from "../../src/mcp"
 import { McpAuth } from "../../src/mcp/auth"
 import { ManagedClient } from "../../src/mcp/managed-client"
@@ -137,7 +137,7 @@ it.live("a rejected tool is never replayed and only its calling session gets the
       Effect.promise(async () => {
         await HostMcp.oauth?.close()
         HostMcp.oauth = undefined
-        server.stop(true)
+        await server.stop(true)
       }),
     )
     yield* provideTmpdirInstance(() =>
@@ -145,7 +145,7 @@ it.live("a rejected tool is never replayed and only its calling session gets the
         const mcp = yield* MCP.Service
         yield* mcp.add("library", { type: "remote", url: server.url.origin + "/mcp", oauth: { clientId: "example" } })
         expect((yield* mcp.status()).library?.status).toBe("needs_auth")
-        expect((yield* mcp.authenticate("library")).status).toBe("connected")
+        expect(yield* mcp.authenticate("library")).toEqual({ status: "connected", oauth: true })
         expect(yield* mcp.oauthTools!("library")).toMatchObject([{ name: "save" }])
         const context = { sessionId: "ses_example", turnId: "turn_example", actorId: "main" }
         const tools = yield* mcp.tools(context)
@@ -157,9 +157,94 @@ it.live("a rejected tool is never replayed and only its calling session gets the
         expect(yield* mcp.oauthIncident!("ses_other")).toBeUndefined()
         expect(yield* mcp.oauthIncident!(context.sessionId)).toBe("library")
         expect((yield* mcp.status()).library).toMatchObject({ status: "needs_auth", expired: true })
+        expect((yield* mcp.readiness!()).servers.find((item) => item.name === "library")).toEqual({
+          name: "library",
+          status: "needs_auth",
+        })
         yield* mcp.oauthIncident!(context.sessionId, "library")
         expect(yield* mcp.oauthIncident!(context.sessionId)).toBeUndefined()
         yield* MCP.releaseTurnClients(context)
+
+        // Reconnect, trigger expiry on a new session, and verify removeAuth clears the incident.
+        expect(yield* mcp.authenticate("library")).toEqual({ status: "connected", oauth: true })
+        const second = { sessionId: "ses_remove", turnId: "turn_remove", actorId: "main" }
+        const secondTools = yield* mcp.tools(second)
+        yield* Effect.promise(async () => {
+          await expect(
+            Promise.resolve(secondTools.library_save.execute!({}, { toolCallId: "call_remove", messages: [] })),
+          ).rejects.toThrow()
+        })
+        expect(yield* mcp.oauthIncident!(second.sessionId)).toBe("library")
+        yield* mcp.removeAuth("library")
+        expect(yield* mcp.oauthIncident!(second.sessionId)).toBeUndefined()
+        yield* MCP.releaseTurnClients(second)
+      }),
+    )
+  }),
+)
+
+it.live("interrupting authenticate releases the OAuth login slot and SSE 401 resolves to needs_auth", () =>
+  Effect.gen(function* () {
+    const { HostMcp } = yield* Effect.promise(() => import("../../src/mcp/host"))
+    let stored: string | undefined
+    let opened = Promise.withResolvers<void>()
+    let autoComplete = false
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { origin, pathname } = new URL(request.url)
+        if (pathname === "/.well-known/oauth-protected-resource/sse")
+          return Response.json({ resource: origin + "/sse", authorization_servers: [origin] })
+        if (pathname === "/.well-known/oauth-authorization-server")
+          return Response.json({
+            issuer: origin,
+            authorization_endpoint: origin + "/auth",
+            token_endpoint: origin + "/token",
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          })
+        if (pathname === "/token") return Response.json({ access_token: "sse-access", token_type: "Bearer" })
+        // StreamableHTTP POST gets 405 so connectRemote falls back to SSE GET, which returns 401.
+        if (request.method === "POST") return new Response(null, { status: 405 })
+        return new Response(null, { status: 401 })
+      },
+    })
+    HostMcp.configureOAuth({
+      read: () => stored,
+      write: async (value) => {
+        stored = value
+      },
+      async open(url) {
+        opened.resolve()
+        if (!autoComplete) return
+        const query = new URL(url).searchParams
+        await fetch(query.get("redirect_uri") + "?code=ok&state=" + query.get("state"))
+      },
+    })
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        await HostMcp.oauth?.close()
+        HostMcp.oauth = undefined
+        await server.stop(true)
+      }),
+    )
+    yield* provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const mcp = yield* MCP.Service
+        yield* mcp.add("sseOnly", { type: "remote", url: server.url.origin + "/sse", oauth: { clientId: "example" } })
+        expect((yield* mcp.status()).sseOnly?.status).toBe("needs_auth")
+        const fiber = yield* Effect.forkChild(mcp.authenticate("sseOnly"))
+        yield* Effect.promise(() => opened.promise)
+        expect(HostMcp.oauth?.pending("sseOnly")).toBe("waiting")
+        yield* Fiber.interrupt(fiber)
+        expect(HostMcp.oauth?.pending("sseOnly")).toBeUndefined()
+        expect(McpOAuthCallback.isRunning()).toBe(false)
+        opened = Promise.withResolvers<void>()
+        autoComplete = true
+        // Slot is free for a follow-up login attempt (fails on reconnect since /sse still returns 401, not slot conflict).
+        const next = yield* mcp.authenticate("sseOnly")
+        expect(next.status).toBe("needs_auth")
       }),
     )
   }),
