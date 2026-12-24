@@ -89,10 +89,7 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
   res.setHeader("Referrer-Policy", "no-referrer")
   if (
     req.method !== "GET" ||
-    req.headers.origin ||
-    ![`127.0.0.1:${currentPort}`, `localhost:${currentPort}`].includes(req.headers.host ?? "") ||
-    url.searchParams.getAll("state").length !== 1 ||
-    url.searchParams.getAll("code").length > 1
+    ![`127.0.0.1:${currentPort}`, `localhost:${currentPort}`].includes(req.headers.host ?? "")
   ) {
     res.writeHead(400).end("Invalid OAuth callback")
     return
@@ -100,6 +97,21 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
   if (url.pathname !== currentPath) {
     res.writeHead(404)
     res.end("Not found")
+    return
+  }
+
+  // A cross-origin redirect after the consent POST can serialize its origin as
+  // "null". Accept it only for navigation when the browser supplies Fetch Metadata.
+  const origin = req.headers.origin
+  const mode = req.headers["sec-fetch-mode"]
+  if (
+    (origin != null && (origin !== "null" || (mode != null && mode !== "navigate"))) ||
+    url.searchParams.getAll("state").length > 1 ||
+    url.searchParams.getAll("code").length > 1 ||
+    url.searchParams.getAll("error").length > 1 ||
+    (url.searchParams.has("code") && url.searchParams.has("error"))
+  ) {
+    res.writeHead(400).end("Invalid OAuth callback")
     return
   }
 
@@ -118,28 +130,15 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
     return
   }
 
-  if (error) {
-    const errorMsg = "Authorization denied"
-    if (pendingAuths.has(state)) {
-      const pending = pendingAuths.get(state)!
-      clearTimeout(pending.timeout)
-      pendingAuths.delete(state)
-      cleanupStateIndex(state)
-      pending.reject(new Error(errorMsg))
-    }
-    res.writeHead(200, { "Content-Type": "text/html" })
-    res.end(HTML_ERROR(errorMsg))
-    return
-  }
-
-  if (!code) {
+  if (!code && !error) {
     res.writeHead(400, { "Content-Type": "text/html" })
     res.end(HTML_ERROR("No authorization code provided"))
     return
   }
 
-  // Validate state parameter
-  if (!pendingAuths.has(state)) {
+  // An OAuth denial must match a pending login just like a successful response.
+  const pending = pendingAuths.get(state)
+  if (!pending) {
     const errorMsg = "Invalid or expired state parameter - potential CSRF attack"
     log.error("oauth callback with invalid state")
     res.writeHead(400, { "Content-Type": "text/html" })
@@ -147,11 +146,16 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
     return
   }
 
-  const pending = pendingAuths.get(state)!
-
   clearTimeout(pending.timeout)
   pendingAuths.delete(state)
   cleanupStateIndex(state)
+  if (!code) {
+    const errorMsg = "Authorization denied"
+    pending.reject(new Error(errorMsg))
+    res.writeHead(200, { "Content-Type": "text/html" })
+    res.end(HTML_ERROR(errorMsg))
+    return
+  }
   pending.resolve(code)
 
   res.writeHead(200, { "Content-Type": "text/html" })

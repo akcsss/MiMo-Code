@@ -1,3 +1,4 @@
+import { request } from "node:http"
 import { test, expect, describe, afterEach } from "bun:test"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
 import { parseRedirectUri } from "../../src/mcp/oauth-provider"
@@ -30,5 +31,70 @@ describe("McpOAuthCallback.ensureRunning", () => {
   test("starts server with custom redirectUri port and path", async () => {
     await McpOAuthCallback.ensureRunning("http://127.0.0.1:18000/custom/callback")
     expect(McpOAuthCallback.isRunning()).toBe(true)
+  })
+})
+
+// [TP-R26-04] Exercise the loopback listener with exact browser headers, including a
+// serialized opaque Origin after the consent form redirects across origins.
+describe("OAuth callback navigation", () => {
+  const redirect = "http://127.0.0.1:18000/custom/callback"
+  const valid = redirect + "?state=pending&code=approved"
+
+  function send(url: string, headers: Record<string, string> = {}, method = "GET") {
+    return new Promise<{ status: number | undefined; body: string; type?: string }>((resolve, reject) => {
+      const req = request(url, { method, headers }, (res) => {
+        let body = ""
+        res.setEncoding("utf8")
+        res.on("data", (chunk) => {
+          body += chunk
+        })
+        res.on("error", reject)
+        res.on("end", () => resolve({ status: res.statusCode, body, type: res.headers["content-type"] }))
+      })
+      req.on("error", reject)
+      req.end()
+    })
+  }
+
+  afterEach(() => McpOAuthCallback.stop())
+
+  test("non-callback paths and missing state have distinct responses", async () => {
+    await McpOAuthCallback.ensureRunning(redirect)
+    expect((await send(new URL("/favicon.ico", redirect).href)).status).toBe(404)
+    const missing = await send(redirect + "?code=approved")
+    expect(missing.status).toBe(400)
+    expect(missing.type).toContain("text/html")
+    expect(missing.body).toContain("Missing required state")
+  })
+
+  test("invalid requests do not consume a pending login and a navigation can complete it exactly once", async () => {
+    await McpOAuthCallback.ensureRunning(redirect)
+    const pending = McpOAuthCallback.waitForCallback("pending", "example").catch(() => undefined)
+    const navigation = { Origin: "null", "Sec-Fetch-Mode": "navigate" }
+    expect((await send(valid, { Origin: "https://example.org" })).status).toBe(400)
+    expect((await send(valid, { ...navigation, "Sec-Fetch-Mode": "cors" })).status).toBe(400)
+    expect((await send(valid, { ...navigation, "Sec-Fetch-Mode": "no-cors" })).status).toBe(400)
+    expect((await send(valid, { Host: "example.org" })).status).toBe(400)
+    expect((await send(valid, navigation, "POST")).status).toBe(400)
+    expect((await send(valid + "&state=pending", navigation)).status).toBe(400)
+    expect((await send(valid + "&code=second", navigation)).status).toBe(400)
+    expect((await send(valid + "&error=access_denied", navigation)).status).toBe(400)
+    expect((await send(redirect + "?state=pending&error=a&error=b", navigation)).status).toBe(400)
+    expect((await send(redirect + "?state=unknown&code=approved", navigation)).status).toBe(400)
+    expect((await send(valid, navigation)).status).toBe(200)
+    expect(await pending).toBe("approved")
+    expect((await send(valid, navigation)).status).toBe(400)
+  })
+
+  test("supports navigation without fetch metadata and rejects replay of denial", async () => {
+    await McpOAuthCallback.ensureRunning(redirect)
+    const first = McpOAuthCallback.waitForCallback("pending", "example").catch(() => undefined)
+    expect((await send(valid, { Origin: "null" })).status).toBe(200)
+    expect(await first).toBe("approved")
+    const denied = McpOAuthCallback.waitForCallback("other", "example").catch((error: Error) => error.message)
+    const decline = redirect + "?state=other&error=access_denied"
+    expect((await send(decline)).status).toBe(200)
+    expect(await denied).toBe("Authorization denied")
+    expect((await send(decline)).status).toBe(400)
   })
 })
