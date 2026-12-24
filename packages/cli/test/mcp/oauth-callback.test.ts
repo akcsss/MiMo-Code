@@ -1,7 +1,6 @@
 import { request } from "node:http"
 import { test, expect, describe, afterEach } from "bun:test"
-import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
-import { parseRedirectUri } from "../../src/mcp/oauth-provider"
+import { McpOAuthCallback, parseRedirectUri } from "../../src/mcp/oauth-callback"
 
 describe("parseRedirectUri", () => {
   test("returns defaults when no URI provided", () => {
@@ -29,8 +28,31 @@ describe("McpOAuthCallback.ensureRunning", () => {
   })
 
   test("starts server with custom redirectUri port and path", async () => {
-    await McpOAuthCallback.ensureRunning("http://127.0.0.1:18000/custom/callback")
+    const bound = await McpOAuthCallback.ensureRunning("http://127.0.0.1:18000/custom/callback")
+    expect(bound).toBe("http://127.0.0.1:18000/custom/callback")
     expect(McpOAuthCallback.isRunning()).toBe(true)
+  })
+
+  test("falls back to an ephemeral loopback port when default 19876 is occupied", async () => {
+    const { createServer } = await import("node:net")
+    const blocker = createServer()
+    await new Promise<void>((resolve, reject) => {
+      blocker.once("error", reject)
+      blocker.listen(19876, "127.0.0.1", () => resolve())
+    })
+    try {
+      const bound = await McpOAuthCallback.ensureRunning(undefined, { allowFallback: true })
+      const parsed = new URL(bound)
+      expect(parsed.hostname).toBe("127.0.0.1")
+      expect(parsed.pathname).toBe("/mcp/oauth/callback")
+      expect(Number(parsed.port)).toBeGreaterThan(0)
+      expect(Number(parsed.port)).not.toBe(19876)
+      // Reusing fallback while running returns the same bound URL.
+      expect(await McpOAuthCallback.ensureRunning(undefined, { allowFallback: true })).toBe(bound)
+    } finally {
+      await McpOAuthCallback.stop()
+      await new Promise<void>((resolve) => blocker.close(() => resolve()))
+    }
   })
 })
 

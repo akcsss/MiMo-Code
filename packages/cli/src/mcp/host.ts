@@ -1,13 +1,7 @@
-import { RemoteOAuth, type OAuthHost } from "./remote-oauth"
 import { ConfigMCP } from "../config/mcp"
 
 /** Process-local embedder connections. Never persisted to user configuration. */
 export namespace HostMcp {
-  export let oauth: RemoteOAuth | undefined
-  export function configureOAuth(host: OAuthHost) {
-    oauth = new RemoteOAuth(host)
-  }
-
   let entries: Record<string, ConfigMCP.Info> = {}
   /** Per-name lifecycle counter. Unchanged content keeps the same revision; remove bumps; restore is a new generation. */
   const nameGen = new Map<string, number>()

@@ -10,6 +10,7 @@ export { Instance } from "./project/instance"
 export { JsonMigration } from "./storage"
 export { ChildProcessEnv } from "./util/child-process-env"
 export { HostMcp } from "./mcp/host"
+export { McpOAuth } from "./mcp/remote-oauth"
 export { HostModelTransport } from "./provider/host-transport"
 /** Capability API tokens — single mint/verify source for embedders. */
 export { LLMServerTokens } from "./llm-server/tokens"

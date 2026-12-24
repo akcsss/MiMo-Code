@@ -1,14 +1,14 @@
 import { expect, spyOn } from "bun:test"
 import { Effect, Fiber, Layer } from "effect"
 import { MCP } from "../../src/mcp"
-import { McpAuth } from "../../src/mcp/auth"
+import { McpOAuth } from "../../src/mcp/remote-oauth"
 import { ManagedClient } from "../../src/mcp/managed-client"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
 import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
 import { provideTmpdirInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
-const it = testEffect(Layer.mergeAll(MCP.defaultLayer, McpAuth.defaultLayer, CrossSpawnSpawner.defaultLayer))
+const it = testEffect(Layer.mergeAll(MCP.defaultLayer, CrossSpawnSpawner.defaultLayer))
 
 it.live("startAuth closes no-redirect probes without replacing the active MCP connection", () =>
   Effect.gen(function* () {
@@ -62,7 +62,6 @@ it.live("startAuth closes no-redirect probes without replacing the active MCP co
           ),
         )
         const mcp = yield* MCP.Service
-        const auth = yield* McpAuth.Service
         const active = (yield* mcp.clients()).example!
         expect(active.transport).toBeDefined()
 
@@ -71,7 +70,6 @@ it.live("startAuth closes no-redirect probes without replacing the active MCP co
           expect(result).toEqual({ authorizationUrl: "", oauthState: expect.any(String) })
           expect(clients).toHaveLength(i + 2)
           expect(clients.at(-1)!.transport).toBeUndefined()
-          expect(yield* auth.getOAuthState("example")).toBeUndefined()
           expect((yield* mcp.clients()).example).toBe(active)
           expect(active.transport).toBeDefined()
         }
@@ -87,7 +85,6 @@ it.live("startAuth closes no-redirect probes without replacing the active MCP co
 // [TP-R27-01] Real MCP transport rejects an expired grant. The UI asks the engine for this session only.
 it.live("a rejected tool is never replayed and only its calling session gets the reconnect prompt", () =>
   Effect.gen(function* () {
-    const { HostMcp } = yield* Effect.promise(() => import("../../src/mcp/host"))
     let stored: string | undefined
     let calls = 0
     const server = Bun.serve({
@@ -123,7 +120,7 @@ it.live("a rejected tool is never replayed and only its calling session gets the
         return Response.json({ jsonrpc: "2.0", id: msg.id, result })
       },
     })
-    HostMcp.configureOAuth({
+    McpOAuth.configure({
       read: () => stored,
       write: async (value) => {
         stored = value
@@ -135,8 +132,7 @@ it.live("a rejected tool is never replayed and only its calling session gets the
     })
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
-        await HostMcp.oauth?.close()
-        HostMcp.oauth = undefined
+        await McpOAuth.reset()
         await server.stop(true)
       }),
     )
@@ -185,7 +181,6 @@ it.live("a rejected tool is never replayed and only its calling session gets the
 
 it.live("interrupting authenticate releases the OAuth login slot and SSE 401 resolves to needs_auth", () =>
   Effect.gen(function* () {
-    const { HostMcp } = yield* Effect.promise(() => import("../../src/mcp/host"))
     let stored: string | undefined
     let opened = Promise.withResolvers<void>()
     let autoComplete = false
@@ -210,7 +205,7 @@ it.live("interrupting authenticate releases the OAuth login slot and SSE 401 res
         return new Response(null, { status: 401 })
       },
     })
-    HostMcp.configureOAuth({
+    McpOAuth.configure({
       read: () => stored,
       write: async (value) => {
         stored = value
@@ -224,8 +219,7 @@ it.live("interrupting authenticate releases the OAuth login slot and SSE 401 res
     })
     yield* Effect.addFinalizer(() =>
       Effect.promise(async () => {
-        await HostMcp.oauth?.close()
-        HostMcp.oauth = undefined
+        await McpOAuth.reset()
         await server.stop(true)
       }),
     )
@@ -236,9 +230,9 @@ it.live("interrupting authenticate releases the OAuth login slot and SSE 401 res
         expect((yield* mcp.status()).sseOnly?.status).toBe("needs_auth")
         const fiber = yield* Effect.forkChild(mcp.authenticate("sseOnly"))
         yield* Effect.promise(() => opened.promise)
-        expect(HostMcp.oauth?.pending("sseOnly")).toBe("waiting")
+        expect(McpOAuth.current().pending("sseOnly")).toBe("waiting")
         yield* Fiber.interrupt(fiber)
-        expect(HostMcp.oauth?.pending("sseOnly")).toBeUndefined()
+        expect(McpOAuth.current().pending("sseOnly")).toBeUndefined()
         expect(McpOAuthCallback.isRunning()).toBe(false)
         opened = Promise.withResolvers<void>()
         autoComplete = true

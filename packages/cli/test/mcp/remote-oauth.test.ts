@@ -304,3 +304,105 @@ test("unauthenticated redirects, notifications/initialized retry, PRM outage res
     await server.stop(true)
   }
 })
+
+test("supports per-server concurrent logins, fallback port when 19876 is busy, and custom clientName", async () => {
+  const { createServer } = await import("node:net")
+  const blocker = createServer()
+  await new Promise<void>((resolve, reject) => {
+    blocker.once("error", reject)
+    blocker.listen(19876, "127.0.0.1", () => resolve())
+  })
+
+  const registeredNames: string[] = []
+  const registeredRedirects: string[] = []
+  let stored: string | undefined
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const u = new URL(req.url)
+      if (u.pathname.startsWith("/.well-known/oauth-protected-resource/")) {
+        const resourcePath = u.pathname.replace("/.well-known/oauth-protected-resource", "")
+        return Response.json({ resource: u.origin + resourcePath, authorization_servers: [u.origin] })
+      }
+      if (u.pathname === "/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: u.origin,
+          authorization_endpoint: u.origin + "/auth",
+          token_endpoint: u.origin + "/token",
+          registration_endpoint: u.origin + "/register",
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+        })
+      }
+      if (u.pathname === "/register") {
+        const body = (await req.json()) as { client_name: string; redirect_uris: string[] }
+        registeredNames.push(body.client_name)
+        registeredRedirects.push(body.redirect_uris[0] ?? "")
+        return Response.json({
+          client_id: "dcr-" + registeredNames.length,
+          redirect_uris: body.redirect_uris,
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+        })
+      }
+      if (u.pathname === "/token") {
+        const data = new URLSearchParams(await req.text())
+        return Response.json({
+          access_token: "tok-" + data.get("code"),
+          token_type: "Bearer",
+          expires_in: 3600,
+        })
+      }
+      return new Response(null, { status: 404 })
+    },
+  })
+
+  const pendingUrls: string[] = []
+  const bothOpened = Promise.withResolvers<void>()
+  const manager = new RemoteOAuth({
+    clientName: "Custom Embedder",
+    read: () => stored,
+    write: async (value) => {
+      stored = value
+    },
+    async open(link) {
+      pendingUrls.push(link)
+      if (pendingUrls.length === 2) bothOpened.resolve()
+    },
+  })
+
+  try {
+    const cfgA = { type: "remote" as const, url: server.url.origin + "/a" }
+    const cfgB = { type: "remote" as const, url: server.url.origin + "/b" }
+
+    const loginA = manager.login("alpha", cfgA, "dcr")
+    const loginB = manager.login("beta", cfgB, "dcr")
+    await bothOpened.promise
+
+    // Same server cannot start a duplicate concurrent login.
+    await expect(manager.login("alpha", cfgA, "dcr")).rejects.toThrow("OAuth login is unavailable")
+
+    // Both logins share the ephemeral fallback port and advertised the custom clientName.
+    expect(registeredNames).toEqual(["Custom Embedder", "Custom Embedder"])
+    expect(registeredRedirects[0]).toBe(registeredRedirects[1])
+    expect(new URL(registeredRedirects[0]!).port).not.toBe("19876")
+
+    for (let i = 0; i < pendingUrls.length; i++) {
+      const params = new URL(pendingUrls[i]!).searchParams
+      const res = await fetch(`${params.get("redirect_uri")}?code=code-${i}&state=${params.get("state")}`)
+      expect(res.status).toBe(200)
+    }
+
+    await Promise.all([loginA, loginB])
+    expect(manager.authorized("alpha", cfgA)).toBe(true)
+    expect(manager.authorized("beta", cfgB)).toBe(true)
+    expect(manager.listStored().map((item) => item.name).sort()).toEqual(["alpha", "beta"])
+    expect(McpOAuthCallback.isRunning()).toBe(false)
+  } finally {
+    await manager.close()
+    await server.stop(true)
+    await new Promise<void>((resolve) => blocker.close(() => resolve()))
+  }
+})

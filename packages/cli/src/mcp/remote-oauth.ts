@@ -1,12 +1,17 @@
 import { createHash, randomBytes } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises"
+import path from "node:path"
+import open from "open"
 import * as sdk from "@modelcontextprotocol/sdk/client/auth.js"
 import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js"
 import type { ConfigMCP } from "../config/mcp"
+import { Global } from "../global"
 import { Log } from "../util"
-import { McpOAuthCallback } from "./oauth-callback"
-import { OAUTH_CALLBACK_PORT, OAUTH_CALLBACK_PATH } from "./oauth-provider"
+import { McpOAuthCallback, OAUTH_CALLBACK_PORT, OAUTH_CALLBACK_PATH } from "./oauth-callback"
 
 const log = Log.create({ service: "mcp.remote-oauth" })
+const DEFAULT_CLIENT_NAME = "MiMoCode"
 const TERMINAL_REFRESH_ERRORS = new Set([
   "invalid_grant",
   "invalid_client",
@@ -23,11 +28,45 @@ const RETRYABLE_POST_METHODS = new Set([
 ])
 
 export interface OAuthHost {
+  clientName?: string
   clientMetadataUrl?: string
-  open(url: string): Promise<unknown>
-  read(): string | undefined
-  write(value: string | undefined): Promise<void>
+  open?: (url: string) => Promise<unknown>
+  read?: () => string | undefined
+  write?: (value: string | undefined) => Promise<void>
+  onBrowserOpenFailed?: (mcpName: string, url: string) => void
 }
+
+export interface LoginOptions {
+  signal?: AbortSignal
+  noBrowser?: boolean
+  onBrowserOpenFailed?: (url: string) => void
+}
+
+export interface PreparedAuth {
+  name: string
+  config: ConfigMCP.Remote
+  issuer: URL
+  metadata: NonNullable<Awaited<ReturnType<typeof sdk.discoverOAuthServerInfo>>["authorizationServerMetadata"]>
+  client: OAuthClientInformationMixed
+  codeVerifier: string
+  redirectUrl: URL
+  authorizationUrl: URL
+  oauthState: string
+  resource?: URL
+  metadataUrl?: string
+}
+
+export interface StoredGrantSummary {
+  id: string
+  name?: string
+  url?: string
+  clientId: string
+  hasTokens: boolean
+  hasRefreshToken: boolean
+  expiresAt?: number
+  issuer: string
+}
+
 export function enabled(config: ConfigMCP.Info): config is Remote {
   return config.type === "remote" && config.oauth !== false && !new Headers(config.headers).has("authorization")
 }
@@ -36,6 +75,8 @@ export type Registration = "auto" | "cimd" | "dcr"
 type Remote = ConfigMCP.Remote
 type Choice = { clientId?: string; cimd?: string; supportsCimd: boolean; dcr: boolean }
 type Grant = {
+  name?: string
+  url?: string
   generation: string
   client: OAuthClientInformationMixed
   tokens: OAuthTokens
@@ -49,10 +90,14 @@ type Attempt = { signal: AbortController; url?: string }
 const callback = "http://127.0.0.1:" + OAUTH_CALLBACK_PORT + OAUTH_CALLBACK_PATH
 
 export class LoginRequired extends Error {
-  constructor(readonly missing = false) {
+  constructor(
+    readonly missing = false,
+    readonly prepared?: PreparedAuth,
+  ) {
     super(missing ? "OAuth client registration required" : "OAuth authentication required")
   }
 }
+
 export const dynamicRegistration = Symbol("DCR")
 export function registration(mode: Registration, options: Choice) {
   if (mode === "auto" && options.clientId) return options.clientId
@@ -72,7 +117,87 @@ function safe(url: URL, loopback = false) {
   return url
 }
 
-function key(name: string, config: Remote) {
+function validateRedirectUrl(raw: string): URL {
+  const redirectUrl = new URL(raw)
+  if (
+    redirectUrl.protocol !== "http:" ||
+    !["127.0.0.1", "localhost"].includes(redirectUrl.hostname) ||
+    !redirectUrl.port ||
+    redirectUrl.username ||
+    redirectUrl.password ||
+    redirectUrl.search ||
+    redirectUrl.hash
+  ) {
+    throw new Error("Invalid OAuth callback")
+  }
+  return redirectUrl
+}
+
+function defaultClientMetadataUrl(): string | undefined {
+  const raw = process.env.MIMO_MCP_CLIENT_METADATA_URL?.trim()
+  if (!raw) return undefined
+  try {
+    return safe(new URL(raw)).href
+  } catch {
+    log.warn("ignoring invalid MIMO_MCP_CLIENT_METADATA_URL")
+    return undefined
+  }
+}
+
+function defaultStorePath(): string {
+  return path.join(Global.Path.data, "mcp-oauth.json")
+}
+
+function defaultRead(): string | undefined {
+  try {
+    return readFileSync(defaultStorePath(), "utf8")
+  } catch {
+    return undefined
+  }
+}
+
+async function defaultWrite(value: string | undefined): Promise<void> {
+  const filepath = defaultStorePath()
+  if (value === undefined) {
+    await rm(filepath, { force: true })
+    return
+  }
+  await mkdir(path.dirname(filepath), { recursive: true })
+  const tmp = `${filepath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+  try {
+    await writeFile(tmp, value, { encoding: "utf8", mode: 0o600 })
+    await rename(tmp, filepath)
+    if (process.platform !== "win32") {
+      await chmod(filepath, 0o600).catch(() => {})
+    }
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {})
+    throw err
+  }
+}
+
+/**
+ * Default engine browser opener. Waits briefly for immediate spawn errors or
+ * non-zero exit codes so callers can surface the manual URL fallback.
+ */
+async function defaultOpen(url: string): Promise<void> {
+  const subprocess = await open(url)
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => resolve(), 500)
+    subprocess.on("error", (err) => {
+      clearTimeout(timer)
+      reject(err)
+    })
+    subprocess.on("exit", (code) => {
+      if (code !== null && code !== 0) {
+        clearTimeout(timer)
+        reject(new Error(`Browser open failed with exit code ${code}`))
+      }
+    })
+  })
+}
+
+export function key(name: string, config: Remote): string {
   const o = config.oauth || {}
   return createHash("sha256")
     .update(JSON.stringify([name, config.url, o.clientId, o.scope, o.redirectUri, o.clientSecret]))
@@ -85,7 +210,26 @@ function withTokens(grant: Grant, tokens: OAuthTokens): Grant {
   return { ...grant, tokens, expires: tokens.expires_in ? Date.now() + tokens.expires_in * 1000 : undefined }
 }
 
-// A single host owns all workspace connections. Never cache bearer headers on a transport.
+function isRemoteConfig(value: unknown): value is Remote {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    (value as { type?: unknown }).type === "remote" &&
+    typeof (value as { url?: unknown }).url === "string"
+  )
+}
+
+function buildFetchFn(loopback: boolean, signal?: AbortSignal) {
+  return (input: string | URL, init?: RequestInit) => {
+    const signals = [AbortSignal.timeout(15000)]
+    if (signal) signals.push(signal)
+    if (init?.signal) signals.push(init.signal)
+    return fetch(safe(new URL(input), loopback), { ...init, signal: AbortSignal.any(signals), redirect: "error" })
+  }
+}
+
+// Engine-native OAuth runtime for remote MCP servers.
+// Never cache bearer headers on a transport; always read and refresh per request.
 export class RemoteOAuth {
   private stopped = false
   private attempts = new Map<string, Attempt>()
@@ -93,11 +237,34 @@ export class RemoteOAuth {
   private invalid = new Set<string>()
   private challenges = new Map<string, ReturnType<typeof sdk.extractWWWAuthenticateParams>>()
   private mutations: Promise<void> = Promise.resolve()
+  private readonly host: OAuthHost
 
-  constructor(private host: OAuthHost) {}
+  constructor(host: OAuthHost = {}) {
+    this.host = host
+  }
+
+  private get clientName(): string {
+    return this.host.clientName?.trim() || DEFAULT_CLIENT_NAME
+  }
+
+  private get clientMetadataUrl(): string | undefined {
+    return this.host.clientMetadataUrl ?? defaultClientMetadataUrl()
+  }
+
+  private readStore(): string | undefined {
+    return this.host.read ? this.host.read() : defaultRead()
+  }
+
+  private writeStore(value: string | undefined): Promise<void> {
+    return this.host.write ? this.host.write(value) : defaultWrite(value)
+  }
+
+  private openBrowser(url: string): Promise<unknown> {
+    return this.host.open ? this.host.open(url) : defaultOpen(url)
+  }
 
   private all(): Record<string, Grant> {
-    const raw = this.host.read()
+    const raw = this.readStore()
     if (!raw) return {}
     try {
       const parsed = JSON.parse(raw)
@@ -107,35 +274,79 @@ export class RemoteOAuth {
       return {}
     }
   }
-  async configurationChanged(name: string, previous: Remote, next?: Remote) {
-    if (previous.type !== "remote" || !enabled(previous)) return
-    if (!next || !enabled(next) || key(name, previous) !== key(name, next)) {
+
+  async configurationChanged(name: string, previous: unknown, next?: unknown) {
+    if (!isRemoteConfig(previous) || !enabled(previous)) return
+    if (!isRemoteConfig(next) || !enabled(next) || key(name, previous) !== key(name, next)) {
       await this.forget(name, previous)
     } else if (next.enabled === false) {
       this.cancel(name)
     }
   }
+
   private grant(name: string, config: Remote) {
     return this.all()[key(name, config)]
   }
+
   generation(name: string, config: Remote) {
     return this.grant(name, config)?.generation
   }
+
   authorized(name: string, config: Remote) {
     return Boolean(this.grant(name, config))
   }
+
   expired(name: string, config: Remote) {
     return this.invalid.has(key(name, config))
   }
+
+  authStatus(name: string, config: Remote): "authenticated" | "expired" | "not_authenticated" {
+    if (this.expired(name, config)) return "expired"
+    const grant = this.grant(name, config)
+    if (!grant) return "not_authenticated"
+    if (grant.expires && grant.expires <= Date.now() && !grant.tokens.refresh_token) return "expired"
+    return "authenticated"
+  }
+
+  grantInfo(name: string, config: Remote): StoredGrantSummary | undefined {
+    const id = key(name, config)
+    const grant = this.all()[id]
+    if (!grant) return undefined
+    return {
+      id,
+      name: grant.name ?? name,
+      url: grant.url ?? config.url,
+      clientId: grant.client.client_id,
+      hasTokens: Boolean(grant.tokens?.access_token),
+      hasRefreshToken: Boolean(grant.tokens?.refresh_token),
+      expiresAt: grant.expires,
+      issuer: grant.issuer,
+    }
+  }
+
+  listStored(): StoredGrantSummary[] {
+    return Object.entries(this.all()).map(([id, grant]) => ({
+      id,
+      name: grant.name,
+      url: grant.url,
+      clientId: grant.client.client_id,
+      hasTokens: Boolean(grant.tokens?.access_token),
+      hasRefreshToken: Boolean(grant.tokens?.refresh_token),
+      expiresAt: grant.expires,
+      issuer: grant.issuer,
+    }))
+  }
+
   pending(name: string) {
     const attempt = this.attempts.get(name)
     return attempt ? (attempt.url ? "waiting" : "starting") : undefined
   }
+
   async reopen(name: string) {
     const url = this.attempts.get(name)?.url
     if (!url) return false
     try {
-      await this.host.open(url)
+      await this.openBrowser(url)
       return true
     } catch (error) {
       log.warn("failed to reopen oauth browser", {
@@ -145,6 +356,7 @@ export class RemoteOAuth {
       return false
     }
   }
+
   cancel(name: string) {
     const attempt = this.attempts.get(name)
     if (!attempt) return
@@ -152,12 +364,14 @@ export class RemoteOAuth {
     attempt.signal.abort()
     McpOAuthCallback.cancelPending(name)
   }
+
   async close() {
     this.stopped = true
     for (const name of this.attempts.keys()) this.cancel(name)
     await McpOAuthCallback.stop()
     await this.mutations
   }
+
   private mutate(
     id: string,
     change: (current: Grant | undefined) => Grant | undefined,
@@ -170,14 +384,14 @@ export class RemoteOAuth {
       const value = change(previous)
       if (value) all[id] = value
       else delete all[id]
-      await this.host.write(Object.keys(all).length ? JSON.stringify(all) : undefined)
+      await this.writeStore(Object.keys(all).length ? JSON.stringify(all) : undefined)
       // Roll back inside the same serialized turn so close() setting stopped cannot leave a cancelled grant behind.
       if (opts?.abort?.aborted && value) {
         const latest = this.all()
         if (latest[id]?.generation === value.generation) {
           if (previous) latest[id] = previous
           else delete latest[id]
-          await this.host.write(Object.keys(latest).length ? JSON.stringify(latest) : undefined)
+          await this.writeStore(Object.keys(latest).length ? JSON.stringify(latest) : undefined)
         }
         opts.abort.throwIfAborted()
       }
@@ -185,6 +399,7 @@ export class RemoteOAuth {
     this.mutations = task.catch(() => {})
     return task
   }
+
   async forget(name: string, config: Remote) {
     this.cancel(name)
     const id = key(name, config)
@@ -193,15 +408,22 @@ export class RemoteOAuth {
     await this.mutate(id, () => undefined)
   }
 
+  async forgetByName(name: string) {
+    this.cancel(name)
+    const ids = Object.entries(this.all())
+      .filter(([, grant]) => grant.name === name)
+      .map(([id]) => id)
+    for (const id of ids) {
+      this.invalid.delete(id)
+      this.challenges.delete(id)
+      await this.mutate(id, () => undefined)
+    }
+  }
+
   private async discover(name: string, config: Remote, signal?: AbortSignal, stored?: Grant) {
     const url = safe(new URL(config.url), true)
     const loopback = url.protocol === "http:"
-    const fetchFn = (input: string | URL, init?: RequestInit) => {
-      const signals = [AbortSignal.timeout(15000)]
-      if (signal) signals.push(signal)
-      if (init?.signal) signals.push(init.signal)
-      return fetch(safe(new URL(input), loopback), { ...init, signal: AbortSignal.any(signals), redirect: "error" })
-    }
+    const fetchFn = buildFetchFn(loopback, signal)
     const challenge = this.challenges.get(key(name, config))
     const resourceMetadataUrl = stored?.metadataUrl ? new URL(stored.metadataUrl) : challenge?.resourceMetadataUrl
     const {
@@ -238,8 +460,157 @@ export class RemoteOAuth {
     return { issuer, metadata, resource, scope, fetchFn, metadataUrl: resourceMetadataUrl?.href }
   }
 
-  async login(name: string, config: Remote, mode: Registration, externalSignal?: AbortSignal) {
-    if (this.stopped || this.attempts.size || externalSignal?.aborted) throw new Error("OAuth login is unavailable")
+  async discoverMetadata(name: string, config: Remote, signal?: AbortSignal) {
+    const { issuer, metadata, resource, scope } = await this.discover(name, config, signal)
+    return {
+      issuer: issuer.href,
+      authorizationEndpoint: metadata.authorization_endpoint,
+      tokenEndpoint: metadata.token_endpoint,
+      registrationEndpoint: metadata.registration_endpoint,
+      supportsCimd: metadata.client_id_metadata_document_supported === true,
+      supportsDcr: Boolean(metadata.registration_endpoint),
+      supportsPkceS256: metadata.code_challenge_methods_supported?.includes("S256") === true,
+      resource: resource?.href,
+      scope,
+    }
+  }
+
+  /**
+   * Prepare an OAuth PKCE authorization request. When `bindCallback` is true (default),
+   * the loopback callback server is bound BEFORE registration/authorization so the
+   * exact bound port (19876 or ephemeral fallback) is advertised in `redirect_uri`.
+   */
+  async prepareAuth(
+    name: string,
+    config: Remote,
+    opts?: { mode?: Registration; bindCallback?: boolean; signal?: AbortSignal },
+  ): Promise<PreparedAuth> {
+    const mode = opts?.mode ?? "auto"
+    const bindCallback = opts?.bindCallback !== false
+    const signal = opts?.signal
+    const { issuer, metadata, resource, scope, fetchFn, metadataUrl } = await this.discover(name, config, signal)
+    const options = config.oauth || {}
+
+    let redirectUrl: URL
+    if (options.redirectUri) {
+      const validated = validateRedirectUrl(options.redirectUri)
+      redirectUrl = bindCallback ? new URL(await McpOAuthCallback.ensureRunning(validated.href)) : validated
+    } else if (bindCallback) {
+      redirectUrl = new URL(await McpOAuthCallback.ensureRunning(undefined, { allowFallback: true }))
+    } else {
+      redirectUrl = new URL(callback)
+    }
+
+    signal?.throwIfAborted()
+    const cimd = this.clientMetadataUrl
+    const choice = registration(mode, {
+      clientId: options.clientId,
+      cimd,
+      supportsCimd: metadata.client_id_metadata_document_supported === true,
+      dcr: !!metadata.registration_endpoint,
+    })
+    if (!choice) throw new LoginRequired(true)
+    if (choice === dynamicRegistration && !bindCallback) {
+      // Passive 401 detection must not execute DCR side effects or hold a loopback port.
+      throw new LoginRequired(false)
+    }
+
+    const state = randomBytes(32).toString("hex")
+    if (choice === cimd) safe(new URL(choice))
+    const client: OAuthClientInformationMixed =
+      choice === dynamicRegistration
+        ? await sdk.registerClient(issuer, {
+            metadata,
+            fetchFn,
+            clientMetadata: {
+              client_name: this.clientName,
+              redirect_uris: [redirectUrl.href],
+              grant_types: ["authorization_code", "refresh_token"],
+              response_types: ["code"],
+              token_endpoint_auth_method: "none",
+              scope,
+            },
+          })
+        : {
+            client_id: choice,
+            ...(choice === options.clientId && options.clientSecret ? { client_secret: options.clientSecret } : {}),
+          }
+
+    const { authorizationUrl, codeVerifier } = await sdk.startAuthorization(issuer, {
+      metadata,
+      clientInformation: client,
+      state,
+      redirectUrl,
+      resource,
+      scope,
+    })
+    signal?.throwIfAborted()
+
+    return {
+      name,
+      config,
+      issuer,
+      metadata,
+      client,
+      codeVerifier,
+      redirectUrl,
+      authorizationUrl,
+      oauthState: state,
+      resource,
+      metadataUrl,
+    }
+  }
+
+  /**
+   * Exchange an authorization code for tokens using a previously prepared PKCE attempt
+   * and persist the rotating grant.
+   */
+  async exchangePrepared(prepared: PreparedAuth, authorizationCode: string, signal?: AbortSignal): Promise<Grant> {
+    const loopback = safe(new URL(prepared.config.url), true).protocol === "http:"
+    const fetchFn = buildFetchFn(loopback, signal)
+    const tokens = await sdk.exchangeAuthorization(prepared.issuer, {
+      metadata: prepared.metadata,
+      clientInformation: prepared.client,
+      authorizationCode,
+      codeVerifier: prepared.codeVerifier,
+      redirectUri: prepared.redirectUrl,
+      resource: prepared.resource,
+      fetchFn,
+    })
+    const id = key(prepared.name, prepared.config)
+    const generation = randomBytes(16).toString("hex")
+    let saved!: Grant
+    await this.mutate(
+      id,
+      () => {
+        signal?.throwIfAborted()
+        saved = withTokens(
+          {
+            name: prepared.name,
+            url: prepared.config.url,
+            client: prepared.client,
+            tokens,
+            generation,
+            issuer: prepared.issuer.href,
+            endpoint: prepared.metadata.token_endpoint,
+            resource: prepared.resource?.href,
+            metadataUrl: prepared.metadataUrl,
+          },
+          tokens,
+        )
+        return saved
+      },
+      { abort: signal },
+    )
+    this.invalid.delete(id)
+    this.challenges.delete(id)
+    return saved
+  }
+
+  async login(name: string, config: Remote, mode: Registration = "auto", opts?: AbortSignal | LoginOptions) {
+    const options: LoginOptions = opts instanceof AbortSignal ? { signal: opts } : (opts ?? {})
+    const externalSignal = options.signal
+    if (this.stopped || this.attempts.has(name) || externalSignal?.aborted) throw new Error("OAuth login is unavailable")
     const attempt: Attempt = { signal: new AbortController() }
     const signal = attempt.signal.signal
     const onExternalAbort = () => {
@@ -248,101 +619,30 @@ export class RemoteOAuth {
     externalSignal?.addEventListener("abort", onExternalAbort, { once: true })
     this.attempts.set(name, attempt)
     try {
-      const { issuer, metadata, resource, scope, fetchFn, metadataUrl } = await this.discover(name, config, signal)
-      const options = config.oauth || {}
-      const redirectUrl = new URL(options.redirectUri || callback)
-      if (
-        redirectUrl.protocol !== "http:" ||
-        !["127.0.0.1", "localhost"].includes(redirectUrl.hostname) ||
-        !redirectUrl.port ||
-        redirectUrl.username ||
-        redirectUrl.password ||
-        redirectUrl.search ||
-        redirectUrl.hash
-      )
-        throw new Error("Invalid OAuth callback")
-      const choice = registration(mode, {
-        clientId: options.clientId,
-        cimd: this.host.clientMetadataUrl,
-        supportsCimd: metadata.client_id_metadata_document_supported === true,
-        dcr: !!metadata.registration_endpoint,
-      })
-      if (!choice) throw new LoginRequired(true)
-      const state = randomBytes(32).toString("hex")
-      if (choice === this.host.clientMetadataUrl) safe(new URL(choice))
-      const client: OAuthClientInformationMixed =
-        choice === dynamicRegistration
-          ? await sdk.registerClient(issuer, {
-              metadata,
-              fetchFn,
-              clientMetadata: {
-                client_name: "MiMo Desktop",
-                redirect_uris: [redirectUrl.href],
-                grant_types: ["authorization_code", "refresh_token"],
-                response_types: ["code"],
-                token_endpoint_auth_method: "none",
-                scope,
-              },
-            })
-          : {
-              client_id: choice,
-              ...(choice === options.clientId && options.clientSecret ? { client_secret: options.clientSecret } : {}),
-            }
-      const { authorizationUrl, codeVerifier } = await sdk.startAuthorization(issuer, {
-        metadata,
-        clientInformation: client,
-        state,
-        redirectUrl,
-        resource,
-        scope,
-      })
+      const prepared = await this.prepareAuth(name, config, { mode, bindCallback: true, signal })
       signal.throwIfAborted()
-      await McpOAuthCallback.ensureRunning(redirectUrl.href)
-      signal.throwIfAborted()
-      const pending = McpOAuthCallback.waitForCallback(state, name)
-      attempt.url = authorizationUrl.href
-      // The OS can refuse the first open. Keep the same PKCE attempt available for a manual retry.
-      void this.host.open(attempt.url).catch(() => {})
+      const pending = McpOAuthCallback.waitForCallback(prepared.oauthState, name)
+      attempt.url = prepared.authorizationUrl.href
+      if (options.noBrowser) {
+        options.onBrowserOpenFailed?.(attempt.url)
+        this.host.onBrowserOpenFailed?.(name, attempt.url)
+      } else {
+        // The OS can refuse the first open. Keep the same PKCE attempt available for a manual retry.
+        const urlToOpen = attempt.url
+        void this.openBrowser(urlToOpen).catch(() => {
+          options.onBrowserOpenFailed?.(urlToOpen)
+          this.host.onBrowserOpenFailed?.(name, urlToOpen)
+        })
+      }
       const authorizationCode = await pending
       attempt.url = undefined
       signal.throwIfAborted()
-      const tokens = await sdk.exchangeAuthorization(issuer, {
-        metadata,
-        clientInformation: client,
-        authorizationCode,
-        codeVerifier,
-        redirectUri: redirectUrl,
-        resource,
-        fetchFn,
-      })
-      const id = key(name, config)
-      const generation = randomBytes(16).toString("hex")
-      await this.mutate(
-        id,
-        () => {
-          signal.throwIfAborted()
-          return withTokens(
-            {
-              client,
-              tokens,
-              generation,
-              issuer: issuer.href,
-              endpoint: metadata.token_endpoint,
-              resource: resource?.href,
-              metadataUrl,
-            },
-            tokens,
-          )
-        },
-        { abort: signal },
-      )
-      this.invalid.delete(id)
-      this.challenges.delete(id)
+      await this.exchangePrepared(prepared, authorizationCode, signal)
     } finally {
       externalSignal?.removeEventListener("abort", onExternalAbort)
       if (this.attempts.get(name) === attempt) this.cancel(name)
-      // Release the loopback port for the next desktop or plugin login.
-      if (!this.attempts.size) await McpOAuthCallback.stop()
+      // Release the loopback port once no OAuth logins remain in flight.
+      if (!this.attempts.size && !McpOAuthCallback.hasPending()) await McpOAuthCallback.stop()
     }
   }
 
@@ -355,6 +655,7 @@ export class RemoteOAuth {
     this.refreshes.set(flight, task)
     return task
   }
+
   private async rotate(name: string, config: Remote, grant: Grant) {
     const id = key(name, config)
     const current = this.grant(name, config)
@@ -423,14 +724,12 @@ export class RemoteOAuth {
       await response.body?.cancel()
       if (!grant) {
         if (this.invalid.has(id)) throw new LoginRequired()
-        const { metadata } = await this.discover(name, config, init?.signal ?? undefined)
-        const choice = registration("auto", {
-          clientId: (config.oauth || {}).clientId,
-          cimd: this.host.clientMetadataUrl,
-          supportsCimd: metadata.client_id_metadata_document_supported === true,
-          dcr: !!metadata.registration_endpoint,
+        const prepared = await this.prepareAuth(name, config, {
+          mode: "auto",
+          bindCallback: false,
+          signal: init?.signal ?? undefined,
         })
-        throw new LoginRequired(!choice)
+        throw new LoginRequired(false, prepared)
       }
       const next = await this.refresh(name, config, grant)
       // Never repeat a tool invocation, even if an upstream server rejected it with 401.
@@ -456,5 +755,41 @@ export class RemoteOAuth {
       })
       throw new LoginRequired()
     }
+  }
+}
+
+let activeRuntime: RemoteOAuth | undefined
+
+/**
+ * Engine-native MCP OAuth runtime. Works out of the box with engine defaults
+ * (file store, system browser, MiMoCode client name); embedders may optionally
+ * override host ports via `McpOAuth.configure(...)`.
+ */
+export namespace McpOAuth {
+  export function current(): RemoteOAuth {
+    return (activeRuntime ??= new RemoteOAuth())
+  }
+
+  export function configure(host: OAuthHost): RemoteOAuth {
+    activeRuntime = new RemoteOAuth(host)
+    return activeRuntime
+  }
+
+  export async function close(): Promise<void> {
+    await activeRuntime?.close()
+  }
+
+  export async function reset(): Promise<void> {
+    const prev = activeRuntime
+    activeRuntime = undefined
+    await prev?.close()
+  }
+
+  export function configurationChanged(name: string, previous: unknown, next?: unknown): Promise<void> {
+    return current().configurationChanged(name, previous, next)
+  }
+
+  export function grantKey(name: string, config: ConfigMCP.Remote): string {
+    return key(name, config)
   }
 }

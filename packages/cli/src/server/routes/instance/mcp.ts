@@ -1,7 +1,7 @@
 import { Hono } from "hono"
 import { describeRoute, validator, resolver } from "hono-openapi"
 import z from "zod"
-import { HostMcp } from "@/mcp/host"
+import { McpOAuth } from "@/mcp/remote-oauth"
 import { MCP } from "@/mcp"
 import { ConfigMCP } from "@/config/mcp"
 import { errors } from "../../error"
@@ -89,8 +89,10 @@ export const McpRoutes = lazy(() =>
           ...errors(400, 404),
         },
       }),
+      validator("query", z.object({ registration: z.enum(["auto", "cimd", "dcr"]).optional() })),
       async (c) => {
         const name = c.req.param("name")
+        const registration = c.req.valid("query").registration
         const result = await runRequest(
           "McpRoutes.auth.start",
           c,
@@ -100,7 +102,7 @@ export const McpRoutes = lazy(() =>
             if (!supports) return { supports }
             return {
               supports,
-              auth: yield* mcp.startAuth(name),
+              auth: yield* mcp.startAuth(name, registration),
             }
           }),
         )
@@ -143,12 +145,12 @@ export const McpRoutes = lazy(() =>
           return yield* mcp.finishAuth(name, code)
         }),
     )
-    .get("/:name/auth/pending", (c) => c.json({ phase: HostMcp.oauth?.pending(c.req.param("name")) ?? null }))
+    .get("/:name/auth/pending", (c) => c.json({ phase: McpOAuth.current().pending(c.req.param("name")) ?? null }))
     .post("/:name/auth/reopen", async (c) =>
-      c.json({ ok: (await HostMcp.oauth?.reopen(c.req.param("name"))) ?? false }),
+      c.json({ ok: await McpOAuth.current().reopen(c.req.param("name")) }),
     )
     .post("/:name/auth/cancel", (c) => {
-      HostMcp.oauth?.cancel(c.req.param("name"))
+      McpOAuth.current().cancel(c.req.param("name"))
       return c.json({ ok: true })
     })
     .get("/:name/auth/tools", async (c) =>

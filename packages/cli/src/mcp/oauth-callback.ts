@@ -1,11 +1,35 @@
 import { createConnection } from "net"
-import { createServer } from "http"
+import { createServer, type IncomingMessage, type ServerResponse } from "http"
+import type { AddressInfo } from "net"
 import { Log } from "../util"
-import { OAUTH_CALLBACK_PORT, OAUTH_CALLBACK_PATH, parseRedirectUri } from "./oauth-provider"
 
 const log = Log.create({ service: "mcp.oauth-callback" })
 
-// Current callback server configuration (may differ from defaults if custom redirectUri is used)
+export const OAUTH_CALLBACK_PORT = 19876
+export const OAUTH_CALLBACK_PATH = "/mcp/oauth/callback"
+
+/**
+ * Parse a redirect URI to extract host, port and path for the callback server.
+ * Returns defaults if the URI can't be parsed.
+ */
+export function parseRedirectUri(redirectUri?: string): { host: string; port: number; path: string } {
+  if (!redirectUri) {
+    return { host: "127.0.0.1", port: OAUTH_CALLBACK_PORT, path: OAUTH_CALLBACK_PATH }
+  }
+
+  try {
+    const url = new URL(redirectUri)
+    const host = url.hostname === "localhost" ? "localhost" : "127.0.0.1"
+    const port = url.port ? parseInt(url.port, 10) : url.protocol === "https:" ? 443 : 80
+    const path = url.pathname || OAUTH_CALLBACK_PATH
+    return { host, port, path }
+  } catch {
+    return { host: "127.0.0.1", port: OAUTH_CALLBACK_PORT, path: OAUTH_CALLBACK_PATH }
+  }
+}
+
+// Current callback server configuration (may differ from defaults if custom redirectUri or fallback port is used)
+let currentHost = "127.0.0.1"
 let currentPort = OAUTH_CALLBACK_PORT
 let currentPath = OAUTH_CALLBACK_PATH
 
@@ -92,7 +116,7 @@ function cleanupStateIndex(oauthState: string) {
   }
 }
 
-function handleRequest(req: import("http").IncomingMessage, res: import("http").ServerResponse) {
+function handleRequest(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url || "/", `http://localhost:${currentPort}`)
 
   res.setHeader("Cache-Control", "no-store")
@@ -193,39 +217,72 @@ async function stopLocked(): Promise<void> {
   mcpNameToState.clear()
 }
 
-export function ensureRunning(redirectUri?: string): Promise<void> {
-  return enqueue(async () => {
-    // Parse the redirect URI to get port and path (uses defaults if not provided)
-    const { port, path } = parseRedirectUri(redirectUri)
+function bindLoopback(port: number): Promise<{ created: ReturnType<typeof createServer>; port: number }> {
+  return new Promise((resolve, reject) => {
+    const created = createServer(handleRequest)
+    created.once("error", reject)
+    created.listen(port, "127.0.0.1", () => {
+      const addr = created.address() as AddressInfo | null
+      if (!addr?.port) {
+        created.close()
+        reject(new Error("OAuth callback server failed to bind port"))
+        return
+      }
+      resolve({ created, port: addr.port })
+    })
+  })
+}
 
-    // If server is running on a different port/path, stop it first
-    if (server && (currentPort !== port || currentPath !== path)) {
+export interface EnsureRunningOptions {
+  /** When true, fall back to an ephemeral 127.0.0.1 port if the default port is busy. */
+  allowFallback?: boolean
+}
+
+/**
+ * Start (or reuse) the loopback OAuth callback server and return the exact bound callback URL.
+ */
+export function ensureRunning(redirectUri?: string, opts?: EnsureRunningOptions): Promise<string> {
+  return enqueue(async () => {
+    const { host, port, path } = parseRedirectUri(redirectUri)
+    const allowFallback = opts?.allowFallback === true && !redirectUri
+
+    if (server) {
+      if (allowFallback && currentPath === path) {
+        return `http://${host}:${currentPort}${currentPath}`
+      }
+      if (!allowFallback && currentPort === port && currentPath === path) {
+        currentHost = host
+        return `http://${host}:${currentPort}${currentPath}`
+      }
+      if (pendingAuths.size > 0) {
+        throw new Error("OAuth callback server is busy on another endpoint")
+      }
       log.info("stopping oauth callback server to reconfigure", { oldPort: currentPort, newPort: port })
       await stopLocked()
     }
 
-    if (server) return
-
-    const running = await isPortInUse(port)
-    if (running) {
-      throw new Error("OAuth callback port is in use")
+    let bound: { created: ReturnType<typeof createServer>; port: number }
+    try {
+      bound = await bindLoopback(port)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === "EADDRINUSE") {
+        if (!allowFallback) {
+          throw new Error("OAuth callback port is in use")
+        }
+        log.info("default oauth callback port in use, falling back to ephemeral port", { port })
+        bound = await bindLoopback(0)
+      } else {
+        throw err
+      }
     }
 
-    currentPort = port
+    server = bound.created
+    currentHost = host
+    currentPort = bound.port
     currentPath = path
-
-    const created = createServer(handleRequest)
-    server = created
-    await new Promise<void>((resolve, reject) => {
-      created.listen(currentPort, "127.0.0.1", () => {
-        log.info("oauth callback server started", { port: currentPort, path: currentPath })
-        resolve()
-      })
-      created.once("error", (err) => {
-        if (server === created) server = undefined
-        reject(err)
-      })
-    })
+    log.info("oauth callback server started", { port: currentPort, path: currentPath })
+    return `http://${currentHost}:${currentPort}${currentPath}`
   })
 }
 
@@ -257,6 +314,10 @@ export function cancelPending(mcpName: string): void {
   }
 }
 
+export function hasPending(): boolean {
+  return pendingAuths.size > 0
+}
+
 export async function isPortInUse(port: number = OAUTH_CALLBACK_PORT): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = createConnection(port, "127.0.0.1")
@@ -276,6 +337,10 @@ export function stop(): Promise<void> {
 
 export function isRunning(): boolean {
   return server !== undefined
+}
+
+export function currentUrl(): string | undefined {
+  return server ? `http://${currentHost}:${currentPort}${currentPath}` : undefined
 }
 
 export * as McpOAuthCallback from "./oauth-callback"
