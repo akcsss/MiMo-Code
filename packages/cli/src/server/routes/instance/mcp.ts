@@ -1,6 +1,7 @@
 import { Hono } from "hono"
 import { describeRoute, validator, resolver } from "hono-openapi"
 import z from "zod"
+import { HostMcp } from "@/mcp/host"
 import { MCP } from "@/mcp"
 import { ConfigMCP } from "@/config/mcp"
 import { errors } from "../../error"
@@ -142,6 +143,34 @@ export const McpRoutes = lazy(() =>
           return yield* mcp.finishAuth(name, code)
         }),
     )
+    .get("/:name/auth/pending", (c) => c.json({ phase: HostMcp.oauth?.pending(c.req.param("name")) ?? null }))
+    .post("/:name/auth/reopen", async (c) =>
+      c.json({ ok: (await HostMcp.oauth?.reopen(c.req.param("name"))) ?? false }),
+    )
+    .post("/:name/auth/cancel", (c) => {
+      HostMcp.oauth?.cancel(c.req.param("name"))
+      return c.json({ ok: true })
+    })
+    .get("/:name/auth/tools", async (c) =>
+      jsonRequest("McpRoutes.auth.tools", c, function* () {
+        const mcp = yield* MCP.Service
+        const tools = mcp.oauthTools ? yield* mcp.oauthTools(c.req.param("name")) : undefined
+        return tools ? { ok: true, tools } : { ok: false, error: "OAuth tools unavailable" }
+      }),
+    )
+    .get("/oauth/incident/:session", async (c) =>
+      jsonRequest("McpRoutes.incident", c, function* () {
+        const mcp = yield* MCP.Service
+        return { name: mcp.oauthIncident ? yield* mcp.oauthIncident(c.req.param("session")) : undefined }
+      }),
+    )
+    .delete("/oauth/incident/:session", async (c) =>
+      jsonRequest("McpRoutes.dismiss", c, function* () {
+        const mcp = yield* MCP.Service
+        if (mcp.oauthIncident) yield* mcp.oauthIncident(c.req.param("session"), c.req.query("name"))
+        return { ok: true }
+      }),
+    )
     .post(
       "/:name/auth/authenticate",
       describeRoute({
@@ -160,6 +189,7 @@ export const McpRoutes = lazy(() =>
           ...errors(400, 404),
         },
       }),
+      validator("query", z.object({ registration: z.enum(["auto", "cimd", "dcr"]).optional() })),
       async (c) => {
         const name = c.req.param("name")
         const result = await runRequest(
@@ -171,7 +201,7 @@ export const McpRoutes = lazy(() =>
             if (!supports) return { supports }
             return {
               supports,
-              status: yield* mcp.authenticate(name),
+              status: yield* mcp.authenticate(name, c.req.valid("query").registration),
             }
           }),
         )

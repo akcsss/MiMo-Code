@@ -10,7 +10,12 @@ let currentPort = OAUTH_CALLBACK_PORT
 let currentPath = OAUTH_CALLBACK_PATH
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;")
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
 }
 
 const HTML_SUCCESS = `<!DOCTYPE html>
@@ -80,6 +85,18 @@ function cleanupStateIndex(oauthState: string) {
 function handleRequest(req: import("http").IncomingMessage, res: import("http").ServerResponse) {
   const url = new URL(req.url || "/", `http://localhost:${currentPort}`)
 
+  res.setHeader("Cache-Control", "no-store")
+  res.setHeader("Referrer-Policy", "no-referrer")
+  if (
+    req.method !== "GET" ||
+    req.headers.origin ||
+    ![`127.0.0.1:${currentPort}`, `localhost:${currentPort}`].includes(req.headers.host ?? "") ||
+    url.searchParams.getAll("state").length !== 1 ||
+    url.searchParams.getAll("code").length > 1
+  ) {
+    res.writeHead(400).end("Invalid OAuth callback")
+    return
+  }
   if (url.pathname !== currentPath) {
     res.writeHead(404)
     res.end("Not found")
@@ -89,21 +106,20 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
   const code = url.searchParams.get("code")
   const state = url.searchParams.get("state")
   const error = url.searchParams.get("error")
-  const errorDescription = url.searchParams.get("error_description")
 
-  log.info("received oauth callback", { hasCode: !!code, state, error })
+  log.info("received oauth callback", { hasCode: !!code, hasError: !!error })
 
   // Enforce state parameter presence
   if (!state) {
     const errorMsg = "Missing required state parameter - potential CSRF attack"
-    log.error("oauth callback missing state parameter", { url: url.toString() })
+    log.error("oauth callback missing state parameter")
     res.writeHead(400, { "Content-Type": "text/html" })
     res.end(HTML_ERROR(errorMsg))
     return
   }
 
   if (error) {
-    const errorMsg = errorDescription || error
+    const errorMsg = "Authorization denied"
     if (pendingAuths.has(state)) {
       const pending = pendingAuths.get(state)!
       clearTimeout(pending.timeout)
@@ -125,7 +141,7 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
   // Validate state parameter
   if (!pendingAuths.has(state)) {
     const errorMsg = "Invalid or expired state parameter - potential CSRF attack"
-    log.error("oauth callback with invalid state", { state, pendingStates: Array.from(pendingAuths.keys()) })
+    log.error("oauth callback with invalid state")
     res.writeHead(400, { "Content-Type": "text/html" })
     res.end(HTML_ERROR(errorMsg))
     return
@@ -156,8 +172,7 @@ export async function ensureRunning(redirectUri?: string): Promise<void> {
 
   const running = await isPortInUse(port)
   if (running) {
-    log.info("oauth callback server already running on another instance", { port })
-    return
+    throw new Error("OAuth callback port is in use")
   }
 
   currentPort = port
@@ -165,11 +180,14 @@ export async function ensureRunning(redirectUri?: string): Promise<void> {
 
   server = createServer(handleRequest)
   await new Promise<void>((resolve, reject) => {
-    server!.listen(currentPort, () => {
+    server!.listen(currentPort, "127.0.0.1", () => {
       log.info("oauth callback server started", { port: currentPort, path: currentPath })
       resolve()
     })
-    server!.on("error", reject)
+    server!.once("error", (err) => {
+      server = undefined
+      reject(err)
+    })
   })
 }
 

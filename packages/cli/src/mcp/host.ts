@@ -1,14 +1,22 @@
+import { RemoteOAuth, type OAuthHost } from "./remote-oauth"
 import { ConfigMCP } from "../config/mcp"
 
 /** Process-local embedder connections. Never persisted to user configuration. */
 export namespace HostMcp {
+  export let oauth: RemoteOAuth | undefined
+  export function configureOAuth(host: OAuthHost) {
+    oauth = new RemoteOAuth(host)
+  }
+
   let entries: Record<string, ConfigMCP.Info> = {}
   /** Per-name lifecycle counter. Unchanged content keeps the same revision; remove bumps; restore is a new generation. */
   const nameGen = new Map<string, number>()
   let nextGen = 0
 
   export function set(input: Record<string, unknown>) {
-    const next = Object.fromEntries(Object.entries(input).map(([name, value]) => [name, ConfigMCP.Info.zod.parse(value)]))
+    const next = Object.fromEntries(
+      Object.entries(input).map(([name, value]) => [name, ConfigMCP.Info.zod.parse(value)]),
+    )
     if (JSON.stringify(entries) === JSON.stringify(next)) return
     for (const name of new Set([...Object.keys(entries), ...Object.keys(next)])) {
       const prev = JSON.stringify(entries[name])
