@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test"
-import { RemoteOAuth, registration, dynamicRegistration, type OAuthHost } from "../../src/mcp/remote-oauth"
+import { RemoteOAuth, enabled, registration, dynamicRegistration, type OAuthHost } from "../../src/mcp/remote-oauth"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
 import { createHash } from "node:crypto"
 
-// [TP-R25-02]
 test("registration selects only advertised strategies, explicit choices never fall back", () => {
   const options = { clientId: "own", cimd: "https://example.org/client.json", supportsCimd: true, dcr: true }
   expect(registration("auto", options)).toBe("own")
@@ -14,7 +13,6 @@ test("registration selects only advertised strategies, explicit choices never fa
   expect(registration("auto", { supportsCimd: true, dcr: false })).toBeUndefined()
 })
 
-// [TP-R26-01] [TP-R26-02] [TP-R27-01]
 test("loopback PKCE, rotation, concurrent refresh, revocation and stale callback", async () => {
   let challenge = ""
   let refresh = 0
@@ -400,6 +398,111 @@ test("supports per-server concurrent logins, fallback port when 19876 is busy, a
     expect(manager.authorized("beta", cfgB)).toBe(true)
     expect(manager.listStored().map((item) => item.name).sort()).toEqual(["alpha", "beta"])
     expect(McpOAuthCallback.isRunning()).toBe(false)
+  } finally {
+    await manager.close()
+    await server.stop(true)
+    await new Promise<void>((resolve) => blocker.close(() => resolve()))
+  }
+})
+
+test("CIMD and pre-registered clients refuse random-port fallback when 19876 is busy, enabled() tolerates malformed headers, and same-origin redirects + trailing-slash issuers work", async () => {
+  // enabled() never throws synchronously on malformed header values.
+  expect(
+    enabled({
+      type: "remote",
+      url: "https://example.org/mcp",
+      headers: { "Bad Header": "value\r\ninjected" },
+    }),
+  ).toBe(true)
+  expect(
+    enabled({
+      type: "remote",
+      url: "https://example.org/mcp",
+      headers: { AUTHORIZATION: "Bearer static" },
+    }),
+  ).toBe(false)
+
+  let stored: string | undefined
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const u = new URL(req.url)
+      if (u.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        return Response.json({
+          resource: `${u.origin}/mcp`,
+          authorization_servers: [`${u.origin}/realms/demo`],
+        })
+      }
+      if (u.pathname === "/.well-known/oauth-authorization-server/realms/demo") {
+        return Response.json({
+          // Trailing slash differs from PRM's `/realms/demo` and must still validate.
+          issuer: `${u.origin}/realms/demo/`,
+          authorization_endpoint: `${u.origin}/realms/demo/auth`,
+          token_endpoint: `${u.origin}/realms/demo/token`,
+          client_id_metadata_document_supported: true,
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+        })
+      }
+      if (u.pathname === "/realms/demo/token") {
+        return Response.json({ access_token: "redir-token", token_type: "Bearer", expires_in: 3600 })
+      }
+      if (u.pathname === "/mcp") {
+        return Response.redirect(`${u.origin}/mcp/`, 307)
+      }
+      if (u.pathname === "/mcp/") {
+        if (req.headers.get("authorization") === "Bearer redir-token") {
+          return new Response("same-origin-ok", { status: 200 })
+        }
+        return new Response(null, { status: 401 })
+      }
+      if (u.pathname === "/cross") {
+        return Response.redirect("https://evil.example.org/steal", 307)
+      }
+      return new Response(null, { status: 404 })
+    },
+  })
+
+  const { createServer } = await import("node:net")
+  const blocker = createServer()
+  await new Promise<void>((resolve, reject) => {
+    blocker.once("error", reject)
+    blocker.listen(19876, "127.0.0.1", () => resolve())
+  })
+
+  const manager = new RemoteOAuth({
+    clientMetadataUrl: "https://example.org/client.json",
+    read: () => stored,
+    write: async (value) => {
+      stored = value
+    },
+    async open(link) {
+      const params = new URL(link).searchParams
+      await fetch(`${params.get("redirect_uri")}?code=ok&state=${params.get("state")}`)
+    },
+  })
+
+  const cimdCfg = { type: "remote" as const, url: `${server.url.origin}/mcp` }
+  const preRegCfg = { type: "remote" as const, url: `${server.url.origin}/mcp`, oauth: { clientId: "fixed-id" } }
+
+  try {
+    // While 19876 is occupied, CIMD and pre-registered clients must NOT switch to an ephemeral port.
+    await expect(manager.login("cimd-busy", cimdCfg, "cimd")).rejects.toThrow("OAuth callback port is in use")
+    await expect(manager.login("prereg-busy", preRegCfg, "auto")).rejects.toThrow("OAuth callback port is in use")
+
+    // Release 19876; now path-based issuer with trailing slash + same-origin 307 redirect succeed.
+    await new Promise<void>((resolve) => blocker.close(() => resolve()))
+    await manager.login("cimd-ok", cimdCfg, "cimd")
+    const transport = manager.transport("cimd-ok", cimdCfg)
+    const okRes = await transport(cimdCfg.url, { method: "POST", body: "{}" })
+    expect(okRes.status).toBe(200)
+    expect(await okRes.text()).toBe("same-origin-ok")
+
+    // Cross-origin redirects remain strictly rejected when authenticated.
+    await expect(transport(`${server.url.origin}/cross`, { method: "POST", body: "{}" })).rejects.toThrow(
+      "Invalid MCP origin",
+    )
   } finally {
     await manager.close()
     await server.stop(true)

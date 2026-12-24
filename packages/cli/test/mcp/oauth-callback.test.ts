@@ -56,7 +56,7 @@ describe("McpOAuthCallback.ensureRunning", () => {
   })
 })
 
-// [TP-R26-04] Exercise the loopback listener with exact browser headers, including a
+// Exercise the loopback listener with exact browser headers, including a
 // serialized opaque Origin after the consent form redirects across origins.
 describe("OAuth callback navigation", () => {
   const redirect = "http://127.0.0.1:18000/custom/callback"
@@ -95,7 +95,8 @@ describe("OAuth callback navigation", () => {
     const navigation = { Origin: "null", "Sec-Fetch-Mode": "navigate" }
     expect((await send(valid, { Origin: "https://example.org" })).status).toBe(400)
     expect((await send(valid, { "Sec-Fetch-Mode": "no-cors" })).status).toBe(400)
-    expect((await send(valid, { "Sec-Fetch-Mode": "cors" })).status).toBe(400)
+    expect((await send(valid, { "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "cross-site" })).status).toBe(400)
+    expect((await send(valid, { "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin" })).status).toBe(400)
     expect((await send(valid, { ...navigation, "Sec-Fetch-Mode": "cors" })).status).toBe(400)
     expect((await send(valid, { ...navigation, "Sec-Fetch-Mode": "no-cors" })).status).toBe(400)
     expect((await send(valid, { Host: "example.org" })).status).toBe(400)
@@ -108,6 +109,18 @@ describe("OAuth callback navigation", () => {
     expect((await send(valid, navigation)).status).toBe(200)
     expect(await pending).toBe("approved")
     expect((await send(valid, navigation)).status).toBe(400)
+  })
+
+  test("accepts Node undici-style fetch callbacks (Sec-Fetch-Mode: cors without Origin/Sec-Fetch-Site) and stopIfIdle preserves active waits", async () => {
+    await McpOAuthCallback.ensureRunning(redirect)
+    const pending = McpOAuthCallback.waitForCallback("pending", "example")
+    await McpOAuthCallback.stopIfIdle()
+    expect(McpOAuthCallback.isRunning()).toBe(true)
+    const res = await send(valid, { "Sec-Fetch-Mode": "cors" })
+    expect(res.status).toBe(200)
+    expect(await pending).toBe("approved")
+    await McpOAuthCallback.stopIfIdle()
+    expect(McpOAuthCallback.isRunning()).toBe(false)
   })
 
   test("supports navigation without fetch metadata and rejects replay of denial", async () => {

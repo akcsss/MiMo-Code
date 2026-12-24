@@ -90,6 +90,7 @@ interface PendingAuth {
 }
 
 let server: ReturnType<typeof createServer> | undefined
+let ipv6Server: ReturnType<typeof createServer> | undefined
 let lifecycle: Promise<void> = Promise.resolve()
 const pendingAuths = new Map<string, PendingAuth>()
 // Reverse index: mcpName → oauthState, so cancelPending(mcpName) can
@@ -122,10 +123,8 @@ function handleRequest(req: IncomingMessage, res: ServerResponse) {
   res.setHeader("Cache-Control", "no-store")
   res.setHeader("Referrer-Policy", "no-referrer")
   res.setHeader("Connection", "close")
-  if (
-    req.method !== "GET" ||
-    ![`127.0.0.1:${currentPort}`, `localhost:${currentPort}`].includes(req.headers.host ?? "")
-  ) {
+  const allowedHosts = [`127.0.0.1:${currentPort}`, `localhost:${currentPort}`, `[::1]:${currentPort}`]
+  if (req.method !== "GET" || !allowedHosts.includes(req.headers.host ?? "")) {
     res.writeHead(400).end("Invalid OAuth callback")
     return
   }
@@ -135,13 +134,16 @@ function handleRequest(req: IncomingMessage, res: ServerResponse) {
     return
   }
 
-  // A cross-origin redirect after the consent POST can serialize its origin as
-  // "null". Accept it only for navigation when the browser supplies Fetch Metadata.
+  // A cross-origin redirect after the consent POST can serialize its origin as "null".
+  // Reject concrete origins and browser non-navigation requests (cors with Origin/Sec-Fetch-Site,
+  // or no-cors subresources), while permitting non-browser HTTP clients such as Node undici fetch()
+  // which send `Sec-Fetch-Mode: cors` without Origin or Sec-Fetch-Site.
   const origin = req.headers.origin
   const mode = req.headers["sec-fetch-mode"]
+  const site = req.headers["sec-fetch-site"]
   if (
     (origin != null && origin !== "null") ||
-    (mode != null && mode !== "navigate") ||
+    (mode != null && mode !== "navigate" && (origin != null || site != null || mode === "no-cors")) ||
     url.searchParams.getAll("state").length > 1 ||
     url.searchParams.getAll("code").length > 1 ||
     url.searchParams.getAll("error").length > 1 ||
@@ -155,7 +157,11 @@ function handleRequest(req: IncomingMessage, res: ServerResponse) {
   const state = url.searchParams.get("state")
   const error = url.searchParams.get("error")
 
-  log.info("received oauth callback", { hasCode: !!code, hasError: !!error })
+  log.info("received oauth callback", {
+    hasCode: !!code,
+    hasError: !!error,
+    ...(error ? { oauthError: error.slice(0, 64) } : {}),
+  })
 
   // Enforce state parameter presence
   if (!state) {
@@ -185,27 +191,38 @@ function handleRequest(req: IncomingMessage, res: ServerResponse) {
   clearTimeout(pending.timeout)
   pendingAuths.delete(state)
   cleanupStateIndex(state)
+  // Flush the HTML page to the browser before settling the pending promise so an
+  // immediate server stop/closeAllConnections does not reset the response socket.
   if (!code) {
     const errorMsg = "Authorization denied"
-    pending.reject(new Error(errorMsg))
     res.writeHead(200, { "Content-Type": "text/html" })
-    res.end(HTML_ERROR(errorMsg))
+    res.end(HTML_ERROR(errorMsg), () => {
+      pending.reject(new Error(errorMsg))
+    })
     return
   }
-  pending.resolve(code)
 
   res.writeHead(200, { "Content-Type": "text/html" })
-  res.end(HTML_SUCCESS)
+  res.end(HTML_SUCCESS, () => {
+    pending.resolve(code)
+  })
+}
+
+async function closeServer(instance: ReturnType<typeof createServer> | undefined): Promise<void> {
+  if (!instance) return
+  await new Promise<void>((resolve) => {
+    instance.close(() => resolve())
+    instance.closeAllConnections?.()
+  })
 }
 
 async function stopLocked(): Promise<void> {
-  if (server) {
-    const current = server
-    server = undefined
-    await new Promise<void>((resolve) => {
-      current.close(() => resolve())
-      current.closeAllConnections?.()
-    })
+  const current = server
+  const currentV6 = ipv6Server
+  server = undefined
+  ipv6Server = undefined
+  if (current || currentV6) {
+    await Promise.all([closeServer(current), closeServer(currentV6)])
     log.info("oauth callback server stopped")
   }
 
@@ -217,11 +234,14 @@ async function stopLocked(): Promise<void> {
   mcpNameToState.clear()
 }
 
-function bindLoopback(port: number): Promise<{ created: ReturnType<typeof createServer>; port: number }> {
+function bindLoopback(
+  port: number,
+  address: "127.0.0.1" | "::1" = "127.0.0.1",
+): Promise<{ created: ReturnType<typeof createServer>; port: number }> {
   return new Promise((resolve, reject) => {
     const created = createServer(handleRequest)
     created.once("error", reject)
-    created.listen(port, "127.0.0.1", () => {
+    created.listen(port, address, () => {
       const addr = created.address() as AddressInfo | null
       if (!addr?.port) {
         created.close()
@@ -263,7 +283,7 @@ export function ensureRunning(redirectUri?: string, opts?: EnsureRunningOptions)
 
     let bound: { created: ReturnType<typeof createServer>; port: number }
     try {
-      bound = await bindLoopback(port)
+      bound = await bindLoopback(port, "127.0.0.1")
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code
       if (code === "EADDRINUSE") {
@@ -271,17 +291,29 @@ export function ensureRunning(redirectUri?: string, opts?: EnsureRunningOptions)
           throw new Error("OAuth callback port is in use")
         }
         log.info("default oauth callback port in use, falling back to ephemeral port", { port })
-        bound = await bindLoopback(0)
+        bound = await bindLoopback(0, "127.0.0.1")
       } else {
         throw err
       }
     }
 
+    // When a custom redirect URI uses `localhost`, also listen on IPv6 ::1 when available
+    // so clients resolving localhost to ::1 can complete the callback.
+    let v6: ReturnType<typeof createServer> | undefined
+    if (host === "localhost") {
+      try {
+        v6 = (await bindLoopback(bound.port, "::1")).created
+      } catch {
+        // IPv4-only environments or dual-stack sockets are fine on 127.0.0.1.
+      }
+    }
+
     server = bound.created
+    ipv6Server = v6
     currentHost = host
     currentPort = bound.port
     currentPath = path
-    log.info("oauth callback server started", { port: currentPort, path: currentPath })
+    log.info("oauth callback server started", { port: currentPort, path: currentPath, ipv6: Boolean(v6) })
     return `http://${currentHost}:${currentPort}${currentPath}`
   })
 }
@@ -333,6 +365,14 @@ export async function isPortInUse(port: number = OAUTH_CALLBACK_PORT): Promise<b
 
 export function stop(): Promise<void> {
   return enqueue(stopLocked)
+}
+
+/** Stop the callback listener only when no pending OAuth states remain. */
+export function stopIfIdle(): Promise<void> {
+  return enqueue(async () => {
+    if (pendingAuths.size > 0) return
+    await stopLocked()
+  })
 }
 
 export function isRunning(): boolean {

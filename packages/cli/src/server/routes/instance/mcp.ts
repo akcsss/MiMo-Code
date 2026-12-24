@@ -145,33 +145,176 @@ export const McpRoutes = lazy(() =>
           return yield* mcp.finishAuth(name, code)
         }),
     )
-    .get("/:name/auth/pending", (c) => c.json({ phase: McpOAuth.current().pending(c.req.param("name")) ?? null }))
-    .post("/:name/auth/reopen", async (c) =>
-      c.json({ ok: await McpOAuth.current().reopen(c.req.param("name")) }),
-    )
-    .post("/:name/auth/cancel", (c) => {
-      McpOAuth.current().cancel(c.req.param("name"))
-      return c.json({ ok: true })
-    })
-    .get("/:name/auth/tools", async (c) =>
-      jsonRequest("McpRoutes.auth.tools", c, function* () {
-        const mcp = yield* MCP.Service
-        const tools = mcp.oauthTools ? yield* mcp.oauthTools(c.req.param("name")) : undefined
-        return tools ? { ok: true, tools } : { ok: false, error: "OAuth tools unavailable" }
+    .get(
+      "/:name/tools",
+      describeRoute({
+        summary: "List MCP server tools",
+        description: "List cached tool names and descriptions for a connected MCP server.",
+        operationId: "mcp.tools",
+        responses: {
+          200: {
+            description: "Tool list or unavailability",
+            content: {
+              "application/json": {
+                schema: resolver(
+                  z.union([
+                    z.object({
+                      ok: z.literal(true),
+                      tools: z.array(z.object({ name: z.string(), description: z.string().optional() })),
+                    }),
+                    z.object({ ok: z.literal(false), error: z.string() }),
+                  ]),
+                ),
+              },
+            },
+          },
+        },
       }),
+      async (c) =>
+        jsonRequest("McpRoutes.tools", c, function* () {
+          const mcp = yield* MCP.Service
+          const tools = mcp.serverTools ? yield* mcp.serverTools(c.req.param("name")) : undefined
+          return tools ? { ok: true as const, tools } : { ok: false as const, error: "MCP tools unavailable" }
+        }),
     )
-    .get("/oauth/incident/:session", async (c) =>
-      jsonRequest("McpRoutes.incident", c, function* () {
-        const mcp = yield* MCP.Service
-        return { name: mcp.oauthIncident ? yield* mcp.oauthIncident(c.req.param("session")) : undefined }
+    .get(
+      "/:name/auth/pending",
+      describeRoute({
+        summary: "Get pending MCP OAuth phase",
+        description: "Check whether an OAuth login is currently starting or waiting for callback.",
+        operationId: "mcp.auth.pending",
+        responses: {
+          200: {
+            description: "Pending OAuth phase",
+            content: {
+              "application/json": {
+                schema: resolver(z.object({ phase: z.enum(["starting", "waiting"]).nullable() })),
+              },
+            },
+          },
+        },
       }),
+      (c) => c.json({ phase: McpOAuth.current().pending(c.req.param("name")) ?? null }),
     )
-    .delete("/oauth/incident/:session", async (c) =>
-      jsonRequest("McpRoutes.dismiss", c, function* () {
-        const mcp = yield* MCP.Service
-        if (mcp.oauthIncident) yield* mcp.oauthIncident(c.req.param("session"), c.req.query("name"))
-        return { ok: true }
+    .post(
+      "/:name/auth/reopen",
+      describeRoute({
+        summary: "Reopen pending MCP OAuth browser URL",
+        description: "Reopen the active authorization URL for an in-flight MCP OAuth login.",
+        operationId: "mcp.auth.reopen",
+        responses: {
+          200: {
+            description: "Whether the browser URL was reopened",
+            content: {
+              "application/json": {
+                schema: resolver(z.object({ ok: z.boolean() })),
+              },
+            },
+          },
+        },
       }),
+      async (c) => c.json({ ok: await McpOAuth.current().reopen(c.req.param("name")) }),
+    )
+    .post(
+      "/:name/auth/cancel",
+      describeRoute({
+        summary: "Cancel pending MCP OAuth login",
+        description: "Abort an in-flight OAuth login for an MCP server.",
+        operationId: "mcp.auth.cancel",
+        responses: {
+          200: {
+            description: "OAuth login cancelled",
+            content: {
+              "application/json": {
+                schema: resolver(z.object({ ok: z.literal(true) })),
+              },
+            },
+          },
+        },
+      }),
+      (c) => {
+        McpOAuth.current().cancel(c.req.param("name"))
+        return c.json({ ok: true as const })
+      },
+    )
+    .get(
+      "/:name/auth/tools",
+      describeRoute({
+        summary: "List tools for an OAuth-authenticated MCP server",
+        description: "List cached tool names and descriptions for a connected OAuth MCP server.",
+        operationId: "mcp.auth.tools",
+        responses: {
+          200: {
+            description: "Tool list or unavailability",
+            content: {
+              "application/json": {
+                schema: resolver(
+                  z.union([
+                    z.object({
+                      ok: z.literal(true),
+                      tools: z.array(z.object({ name: z.string(), description: z.string().optional() })),
+                    }),
+                    z.object({ ok: z.literal(false), error: z.string() }),
+                  ]),
+                ),
+              },
+            },
+          },
+        },
+      }),
+      async (c) =>
+        jsonRequest("McpRoutes.auth.tools", c, function* () {
+          const mcp = yield* MCP.Service
+          const tools = mcp.oauthTools ? yield* mcp.oauthTools(c.req.param("name")) : undefined
+          return tools ? { ok: true as const, tools } : { ok: false as const, error: "OAuth tools unavailable" }
+        }),
+    )
+    .get(
+      "/oauth/incident/:session",
+      describeRoute({
+        summary: "Get OAuth expiry incident for a session",
+        description: "Return the MCP server name whose expired OAuth grant failed a tool call in this session.",
+        operationId: "mcp.oauth.incident.get",
+        responses: {
+          200: {
+            description: "Affected MCP server name if any",
+            content: {
+              "application/json": {
+                schema: resolver(z.object({ name: z.string().optional() })),
+              },
+            },
+          },
+        },
+      }),
+      async (c) =>
+        jsonRequest("McpRoutes.incident", c, function* () {
+          const mcp = yield* MCP.Service
+          return { name: mcp.oauthIncident ? yield* mcp.oauthIncident(c.req.param("session")) : undefined }
+        }),
+    )
+    .delete(
+      "/oauth/incident/:session",
+      describeRoute({
+        summary: "Dismiss OAuth expiry incident for a session",
+        description: "Clear the OAuth expiry incident for a session (all or matching optional server name).",
+        operationId: "mcp.oauth.incident.dismiss",
+        responses: {
+          200: {
+            description: "Incident dismissed",
+            content: {
+              "application/json": {
+                schema: resolver(z.object({ ok: z.literal(true) })),
+              },
+            },
+          },
+        },
+      }),
+      async (c) =>
+        jsonRequest("McpRoutes.dismiss", c, function* () {
+          const mcp = yield* MCP.Service
+          if (mcp.oauthIncident) yield* mcp.oauthIncident(c.req.param("session"), c.req.query("name") ?? true)
+          return { ok: true as const }
+        }),
     )
     .post(
       "/:name/auth/authenticate",

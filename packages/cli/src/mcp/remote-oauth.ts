@@ -68,7 +68,9 @@ export interface StoredGrantSummary {
 }
 
 export function enabled(config: ConfigMCP.Info): config is Remote {
-  return config.type === "remote" && config.oauth !== false && !new Headers(config.headers).has("authorization")
+  if (config.type !== "remote" || config.oauth === false) return false
+  if (!config.headers) return true
+  return !Object.keys(config.headers).some((k) => k.toLowerCase() === "authorization")
 }
 
 export type Registration = "auto" | "cimd" | "dcr"
@@ -115,6 +117,13 @@ function safe(url: URL, loopback = false) {
     throw new Error("Unsafe OAuth endpoint")
   }
   return url
+}
+
+function normalizeUrl(input: string | URL): string {
+  const url = typeof input === "string" ? new URL(input) : new URL(input.href)
+  const pathname = url.pathname.replace(/\/+$/, "") || "/"
+  url.pathname = pathname
+  return url.href
 }
 
 function validateRedirectUrl(raw: string): URL {
@@ -365,10 +374,12 @@ export class RemoteOAuth {
     McpOAuthCallback.cancelPending(name)
   }
 
-  async close() {
+  async close(opts?: { stopCallback?: boolean }) {
     this.stopped = true
     for (const name of this.attempts.keys()) this.cancel(name)
-    await McpOAuthCallback.stop()
+    if (opts?.stopCallback !== false) {
+      await McpOAuthCallback.stopIfIdle()
+    }
     await this.mutations
   }
 
@@ -425,7 +436,8 @@ export class RemoteOAuth {
     const loopback = url.protocol === "http:"
     const fetchFn = buildFetchFn(loopback, signal)
     const challenge = this.challenges.get(key(name, config))
-    const resourceMetadataUrl = stored?.metadataUrl ? new URL(stored.metadataUrl) : challenge?.resourceMetadataUrl
+    const resourceMetadataUrl =
+      challenge?.resourceMetadataUrl ?? (stored?.metadataUrl ? new URL(stored.metadataUrl) : undefined)
     const {
       authorizationServerUrl,
       authorizationServerMetadata: metadata,
@@ -434,7 +446,7 @@ export class RemoteOAuth {
     const issuer = safe(new URL(authorizationServerUrl), loopback)
     if (
       !metadata ||
-      new URL(metadata.issuer).href !== issuer.href ||
+      normalizeUrl(metadata.issuer) !== normalizeUrl(issuer) ||
       !metadata.code_challenge_methods_supported?.includes("S256")
     )
       throw new Error("Invalid OAuth server metadata")
@@ -450,7 +462,7 @@ export class RemoteOAuth {
       // The SDK swallows RFC 9728 fetch failures and falls back to the server root; do not revoke a grant on transient PRM unavailability.
       if (stored.resource && !resourceMetadata) throw new Error("OAuth resource metadata unavailable")
       if (
-        stored.issuer !== issuer.href ||
+        normalizeUrl(stored.issuer) !== normalizeUrl(issuer) ||
         stored.endpoint !== metadata.token_endpoint ||
         stored.resource !== resource?.href
       )
@@ -476,9 +488,11 @@ export class RemoteOAuth {
   }
 
   /**
-   * Prepare an OAuth PKCE authorization request. When `bindCallback` is true (default),
-   * the loopback callback server is bound BEFORE registration/authorization so the
-   * exact bound port (19876 or ephemeral fallback) is advertised in `redirect_uri`.
+   * Prepare an OAuth PKCE authorization request. Resolves and validates the client
+   * registration strategy BEFORE binding any loopback port. Ephemeral port fallback
+   * is only enabled for dynamic client registration (DCR) where the bound URI is
+   * registered dynamically; CIMD and pre-registered clients strictly bind their
+   * configured/default callback port to avoid redirect_uri_mismatch.
    */
   async prepareAuth(
     name: string,
@@ -491,17 +505,7 @@ export class RemoteOAuth {
     const { issuer, metadata, resource, scope, fetchFn, metadataUrl } = await this.discover(name, config, signal)
     const options = config.oauth || {}
 
-    let redirectUrl: URL
-    if (options.redirectUri) {
-      const validated = validateRedirectUrl(options.redirectUri)
-      redirectUrl = bindCallback ? new URL(await McpOAuthCallback.ensureRunning(validated.href)) : validated
-    } else if (bindCallback) {
-      redirectUrl = new URL(await McpOAuthCallback.ensureRunning(undefined, { allowFallback: true }))
-    } else {
-      redirectUrl = new URL(callback)
-    }
-
-    signal?.throwIfAborted()
+    const configuredRedirect = options.redirectUri ? validateRedirectUrl(options.redirectUri) : undefined
     const cimd = this.clientMetadataUrl
     const choice = registration(mode, {
       clientId: options.clientId,
@@ -514,9 +518,24 @@ export class RemoteOAuth {
       // Passive 401 detection must not execute DCR side effects or hold a loopback port.
       throw new LoginRequired(false)
     }
-
-    const state = randomBytes(32).toString("hex")
     if (choice === cimd) safe(new URL(choice))
+    signal?.throwIfAborted()
+
+    let redirectUrl: URL
+    if (!bindCallback) {
+      redirectUrl = configuredRedirect ?? new URL(callback)
+    } else if (configuredRedirect) {
+      redirectUrl = new URL(await McpOAuthCallback.ensureRunning(configuredRedirect.href))
+    } else if (choice === dynamicRegistration) {
+      // DCR registers the exact redirect_uri dynamically, so ephemeral fallback is safe when 19876 is busy.
+      redirectUrl = new URL(await McpOAuthCallback.ensureRunning(undefined, { allowFallback: true }))
+    } else {
+      // Pre-registered clients and CIMD declare fixed redirect_uris; do not silently switch to a random port.
+      redirectUrl = new URL(await McpOAuthCallback.ensureRunning(callback))
+    }
+
+    signal?.throwIfAborted()
+    const state = randomBytes(32).toString("hex")
     const client: OAuthClientInformationMixed =
       choice === dynamicRegistration
         ? await sdk.registerClient(issuer, {
@@ -618,8 +637,10 @@ export class RemoteOAuth {
     }
     externalSignal?.addEventListener("abort", onExternalAbort, { once: true })
     this.attempts.set(name, attempt)
+    let boundCallback = false
     try {
       const prepared = await this.prepareAuth(name, config, { mode, bindCallback: true, signal })
+      boundCallback = true
       signal.throwIfAborted()
       const pending = McpOAuthCallback.waitForCallback(prepared.oauthState, name)
       attempt.url = prepared.authorizationUrl.href
@@ -641,8 +662,8 @@ export class RemoteOAuth {
     } finally {
       externalSignal?.removeEventListener("abort", onExternalAbort)
       if (this.attempts.get(name) === attempt) this.cancel(name)
-      // Release the loopback port once no OAuth logins remain in flight.
-      if (!this.attempts.size && !McpOAuthCallback.hasPending()) await McpOAuthCallback.stop()
+      // Release the loopback port only if this attempt bound it and no other OAuth logins remain.
+      if (boundCallback && !this.attempts.size) await McpOAuthCallback.stopIfIdle()
     }
   }
 
@@ -699,15 +720,37 @@ export class RemoteOAuth {
       let grant = this.grant(name, config)
       if (generation !== grant?.generation) throw new LoginRequired()
       if (grant?.expires && grant.expires <= Date.now() + 5000) grant = await this.refresh(name, config, grant)
-      const send = (active?: Grant) => {
-        const headers = new Headers(init?.headers)
-        if (active) {
+      const allowedOrigin = new URL(config.url).origin
+      const send = async (active?: Grant) => {
+        if (!active) {
+          return fetch(input, { ...init, redirect: init?.redirect ?? "follow" })
+        }
+        let currentUrl = new URL(input)
+        let currentInit: RequestInit = { ...init, redirect: "manual" }
+        const maxRedirects = 5
+        for (let hop = 0; hop <= maxRedirects; hop++) {
           if (active.generation !== generation || this.generation(name, config) !== generation)
             throw new LoginRequired()
-          if (new URL(input).origin !== new URL(config.url).origin) throw new Error("Invalid MCP origin")
+          if (currentUrl.origin !== allowedOrigin) throw new Error("Invalid MCP origin")
+          const headers = new Headers(currentInit.headers)
           headers.set("Authorization", "Bearer " + active.tokens.access_token)
+          const res = await fetch(currentUrl, { ...currentInit, headers, redirect: "manual" })
+          const location = res.headers.get("location")
+          if (![301, 302, 303, 307, 308].includes(res.status) || !location) return res
+          await res.body?.cancel()
+          if (hop === maxRedirects) throw new Error("Too many MCP redirects")
+          const nextUrl = new URL(location, currentUrl)
+          if (nextUrl.origin !== allowedOrigin) throw new Error("Invalid MCP origin")
+          currentUrl = nextUrl
+          const method = (currentInit.method ?? "GET").toUpperCase()
+          if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+            const nextHeaders = new Headers(currentInit.headers)
+            nextHeaders.delete("content-type")
+            nextHeaders.delete("content-length")
+            currentInit = { ...currentInit, method: "GET", body: undefined, headers: nextHeaders }
+          }
         }
-        return fetch(input, { ...init, headers, redirect: active ? "error" : (init?.redirect ?? "follow") })
+        throw new Error("Too many MCP redirects")
       }
       const response = await send(grant)
       if (response.status !== 401) return response
@@ -771,7 +814,11 @@ export namespace McpOAuth {
   }
 
   export function configure(host: OAuthHost): RemoteOAuth {
+    const previous = activeRuntime
     activeRuntime = new RemoteOAuth(host)
+    if (previous) {
+      void previous.close({ stopCallback: false }).catch(() => {})
+    }
     return activeRuntime
   }
 
