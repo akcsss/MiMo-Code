@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { RemoteOAuth, registration, type OAuthHost } from "../../src/mcp/remote-oauth"
+import { RemoteOAuth, registration, dynamicRegistration, type OAuthHost } from "../../src/mcp/remote-oauth"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
 import { createHash } from "node:crypto"
 
@@ -8,7 +8,7 @@ test("registration selects only advertised strategies, explicit choices never fa
   const options = { clientId: "own", cimd: "https://example.org/client.json", supportsCimd: true, dcr: true }
   expect(registration("auto", options)).toBe("own")
   expect(registration("auto", { ...options, clientId: undefined })).toBe(options.cimd)
-  expect(registration("auto", { ...options, clientId: undefined, cimd: undefined })).toBe("dcr")
+  expect(registration("auto", { ...options, clientId: undefined, cimd: undefined })).toBe(dynamicRegistration)
   expect(registration("cimd", { ...options, supportsCimd: false })).toBeUndefined()
   expect(registration("dcr", { ...options, dcr: false })).toBeUndefined()
   expect(registration("auto", { supportsCimd: true, dcr: false })).toBeUndefined()
@@ -95,7 +95,7 @@ test("loopback PKCE, rotation, concurrent refresh, revocation and stale callback
     expect(calls).toBe(3)
     expect(restarted.expired("example", config)).toBe(true)
     expect(stored ?? "").not.toContain("second")
-    expect((await fetch(callback)).status).toBe(400)
+    expect(McpOAuthCallback.isRunning()).toBe(false)
     host.open = async () => {
       restarted.cancel("example")
     }

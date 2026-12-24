@@ -234,8 +234,9 @@ export async function isPortInUse(port: number = OAUTH_CALLBACK_PORT): Promise<b
 
 export async function stop(): Promise<void> {
   if (server) {
-    await new Promise<void>((resolve) => server!.close(() => resolve()))
+    const current = server
     server = undefined
+    await new Promise<void>((resolve) => current.close(() => resolve()))
     log.info("oauth callback server stopped")
   }
 

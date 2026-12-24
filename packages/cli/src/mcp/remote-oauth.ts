@@ -35,10 +35,11 @@ export class LoginRequired extends Error {
     super(missing ? "OAuth client registration required" : "OAuth authentication required")
   }
 }
+export const dynamicRegistration = Symbol("DCR")
 export function registration(mode: Registration, options: Choice) {
   if (mode === "auto" && options.clientId) return options.clientId
   if (mode !== "dcr" && options.supportsCimd && options.cimd) return options.cimd
-  if (mode !== "cimd" && options.dcr) return "dcr"
+  if (mode !== "cimd" && options.dcr) return dynamicRegistration
 }
 
 function safe(url: URL, loopback = false) {
@@ -68,6 +69,7 @@ function withTokens(grant: Grant, tokens: OAuthTokens): Grant {
 
 // A single host owns all workspace connections. Never cache bearer headers on a transport.
 export class RemoteOAuth {
+  private stopped = false
   private attempts = new Map<string, Attempt>()
   private refreshes = new Map<string, Promise<Grant>>()
   private invalid = new Set<string>()
@@ -78,6 +80,14 @@ export class RemoteOAuth {
 
   private all(): Record<string, Grant> {
     return JSON.parse(this.host.read() ?? "{}")
+  }
+  async configurationChanged(name: string, previous: Remote, next?: Remote) {
+    if (previous.type !== "remote" || !enabled(previous)) return
+    if (!next || !enabled(next) || key(name, previous) !== key(name, next)) {
+      await this.forget(name, previous)
+    } else if (next.enabled === false) {
+      this.cancel(name)
+    }
   }
   private grant(name: string, config: Remote) {
     return this.all()[key(name, config)]
@@ -106,11 +116,13 @@ export class RemoteOAuth {
     McpOAuthCallback.cancelPending(name)
   }
   close() {
+    this.stopped = true
     for (const name of this.attempts.keys()) this.cancel(name)
     return McpOAuthCallback.stop()
   }
   private mutate(id: string, change: (current: Grant | undefined) => Grant | undefined) {
     const task = this.mutations.then(async () => {
+      if (this.stopped) throw new Error("MCP runtime stopped")
       const all = this.all()
       const value = change(all[id])
       if (value) all[id] = value
@@ -171,7 +183,7 @@ export class RemoteOAuth {
   }
 
   async login(name: string, config: Remote, mode: Registration) {
-    if (this.attempts.size) throw new Error("OAuth login already in progress")
+    if (this.stopped || this.attempts.size) throw new Error("OAuth login is unavailable")
     const attempt: Attempt = { signal: new AbortController() }
     const signal = attempt.signal.signal
     this.attempts.set(name, attempt)
@@ -199,7 +211,7 @@ export class RemoteOAuth {
       const state = randomBytes(32).toString("hex")
       if (choice === this.host.clientMetadataUrl) safe(new URL(choice))
       const client: OAuthClientInformationMixed =
-        choice === "dcr"
+        choice === dynamicRegistration
           ? await sdk.registerClient(issuer, {
               metadata,
               fetchFn,
@@ -265,6 +277,8 @@ export class RemoteOAuth {
       this.invalid.delete(id)
     } finally {
       if (this.attempts.get(name) === attempt) this.cancel(name)
+      // Release the loopback port for the next desktop or plugin login.
+      if (!this.attempts.size) await McpOAuthCallback.stop()
     }
   }
 
@@ -344,8 +358,11 @@ export class RemoteOAuth {
       }
       const next = await this.refresh(name, config, grant)
       // Never repeat a tool invocation, even if an upstream server rejected it with 401.
-      if (typeof init?.body === "string" && init.body.includes('"tools/call"'))
-        throw new Error("OAuth refreshed. Retry the tool explicitly.")
+      if (init?.method === "POST") {
+        const request = typeof init.body === "string" ? JSON.parse(init.body) : undefined
+        if (!["initialize", "tools/list", "resources/list", "prompts/list"].includes(request?.method))
+          throw new Error("OAuth refreshed. Retry the tool explicitly.")
+      }
       const retried = await send(next)
       if (retried.status !== 401) return retried
       await retried.body?.cancel()

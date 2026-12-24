@@ -83,3 +83,84 @@ it.live("startAuth closes no-redirect probes without replacing the active MCP co
     expect(clients.every((client) => client.transport == null)).toBe(true)
   }),
 )
+
+// [TP-R27-01] Real MCP transport rejects an expired grant. The UI asks the engine for this session only.
+it.live("a rejected tool is never replayed and only its calling session gets the reconnect prompt", () =>
+  Effect.gen(function* () {
+    const { HostMcp } = yield* Effect.promise(() => import("../../src/mcp/host"))
+    let stored: string | undefined
+    let calls = 0
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { origin, pathname } = new URL(request.url)
+        if (pathname === "/.well-known/oauth-protected-resource/mcp")
+          return Response.json({ resource: origin + "/mcp", authorization_servers: [origin] })
+        if (pathname === "/.well-known/oauth-authorization-server")
+          return Response.json({
+            issuer: origin,
+            authorization_endpoint: origin + "/auth",
+            token_endpoint: origin + "/token",
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          })
+        if (pathname === "/token") return Response.json({ access_token: "test-access", token_type: "Bearer" })
+        if (request.method !== "POST") return new Response(null, { status: 405 })
+        const msg = (await request.json()) as { id?: number; method: string }
+        if (msg.method === "tools/call") calls++
+        if (!request.headers.has("authorization") || msg.method === "tools/call")
+          return new Response(null, { status: 401 })
+        if (msg.id == null) return new Response(null, { status: 202 })
+        const result =
+          msg.method === "initialize"
+            ? {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {} },
+                serverInfo: { name: "example", version: "1" },
+              }
+            : { tools: [{ name: "save", inputSchema: { type: "object" } }] }
+        return Response.json({ jsonrpc: "2.0", id: msg.id, result })
+      },
+    })
+    HostMcp.configureOAuth({
+      read: () => stored,
+      write: async (value) => {
+        stored = value
+      },
+      async open(url) {
+        const query = new URL(url).searchParams
+        await fetch(query.get("redirect_uri") + "?code=ok&state=" + query.get("state"))
+      },
+    })
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        await HostMcp.oauth?.close()
+        HostMcp.oauth = undefined
+        server.stop(true)
+      }),
+    )
+    yield* provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const mcp = yield* MCP.Service
+        yield* mcp.add("library", { type: "remote", url: server.url.origin + "/mcp", oauth: { clientId: "example" } })
+        expect((yield* mcp.status()).library?.status).toBe("needs_auth")
+        expect((yield* mcp.authenticate("library")).status).toBe("connected")
+        expect(yield* mcp.oauthTools!("library")).toMatchObject([{ name: "save" }])
+        const context = { sessionId: "ses_example", turnId: "turn_example", actorId: "main" }
+        const tools = yield* mcp.tools(context)
+        const execute = tools.library_save!.execute!
+        yield* Effect.promise(async () => {
+          await expect(Promise.resolve(execute({}, { toolCallId: "call_example", messages: [] }))).rejects.toThrow()
+        })
+        expect(calls).toBe(1)
+        expect(yield* mcp.oauthIncident!("ses_other")).toBeUndefined()
+        expect(yield* mcp.oauthIncident!(context.sessionId)).toBe("library")
+        expect((yield* mcp.status()).library).toMatchObject({ status: "needs_auth", expired: true })
+        yield* mcp.oauthIncident!(context.sessionId, "library")
+        expect(yield* mcp.oauthIncident!(context.sessionId)).toBeUndefined()
+        yield* MCP.releaseTurnClients(context)
+      }),
+    )
+  }),
+)

@@ -365,7 +365,7 @@ function isMcpConfigured(entry: McpEntry): entry is ConfigMCP.Info {
 
 const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, "_")
 
-// Convert MCP tool definition to AI SDK Tool type
+// Attribute failed tool calls to the retained client and its originating session.
 const onToolFailure = new WeakMap<MCPClient, (session: string) => void>()
 
 export function convertMcpTool(mcpTool: MCPToolDef, client: MCPClient, timeout?: number, context?: TurnContext): Tool {
@@ -1202,9 +1202,12 @@ export const layer = Layer.effect(
         return { status: { ...s.status, [name]: s.status[name] ?? { status: "disabled" as const } } }
       }
       const s = yield* getState()
-      if (HostMcp.oauth && mcp.type === "remote") s.added[name] = mcp
+      if (HostMcp.oauth) {
+        if (mcp.type === "remote") s.added[name] = mcp
+        else delete s.added[name]
+      }
       yield* createAndStore(name, mcp, undefined, { fromHost: false })
-      return { status: s.status }
+      return { status: HostMcp.oauth && mcp.type === "remote" ? { ...s.status, ...(yield* status()) } : s.status }
     })
 
     const connect = Effect.fn("MCP.connect")(function* (name: string) {
@@ -1412,7 +1415,8 @@ export const layer = Layer.effect(
     const getMcpConfig = Effect.fnUntraced(function* (mcpName: string) {
       const cfg = yield* cfgSvc.get()
       const hostEntry = HostMcp.get()[mcpName]
-      const mcpConfig = hostEntry ?? (yield* getState()).added[mcpName] ?? cfg.mcp?.[mcpName]
+      const mcpConfig =
+        hostEntry ?? (HostMcp.oauth ? (yield* getState()).added[mcpName] : undefined) ?? cfg.mcp?.[mcpName]
       if (!mcpConfig || !isMcpConfigured(mcpConfig)) return undefined
       // Capture ownership with the config object so async connect cannot re-bind
       // sampling to a later HostMcp revision.
