@@ -1,6 +1,7 @@
 import { expect, spyOn } from "bun:test"
 import { Effect, Fiber, Layer } from "effect"
 import { MCP } from "../../src/mcp"
+import { EffectBridge } from "../../src/effect"
 import { McpOAuth } from "../../src/mcp/remote-oauth"
 import { ManagedClient } from "../../src/mcp/managed-client"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
@@ -351,6 +352,265 @@ it.live("401 during tools/list resolves to needs_auth, stale clients are pruned/
         yield* mcp.add("disabled-oauth", { ...cfg, enabled: false })
         yield* mcp.removeAuth("disabled-oauth")
         expect((yield* mcp.status())["disabled-oauth"]).toEqual({ status: "disabled" })
+      }),
+    )
+  }),
+)
+
+it.live("startAuth falls back to SSE and completes via loopback callback, host-disabled supportsOAuth is false, refreshHost retires old grants, removeAuth clears prior-config grants, and superseded finishAuth does not persist", () =>
+  Effect.gen(function* () {
+    const { HostMcp } = yield* Effect.promise(() => import("../../src/mcp/host"))
+    let stored: string | undefined
+    let tokenGate: PromiseWithResolvers<void> | undefined
+    let tokenEntered: PromiseWithResolvers<void> | undefined
+    let failToken = false
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { origin, pathname } = new URL(request.url)
+        if (pathname.startsWith("/.well-known/oauth-protected-resource/")) {
+          const resourcePath = pathname.replace("/.well-known/oauth-protected-resource", "")
+          return Response.json({ resource: `${origin}${resourcePath}`, authorization_servers: [origin] })
+        }
+        if (pathname === "/.well-known/oauth-authorization-server") {
+          return Response.json({
+            issuer: origin,
+            authorization_endpoint: `${origin}/auth`,
+            token_endpoint: `${origin}/token`,
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          })
+        }
+        if (pathname === "/token") {
+          tokenEntered?.resolve()
+          if (tokenGate) await tokenGate.promise
+          if (failToken) return Response.json({ error: "invalid_grant" }, { status: 400 })
+          return Response.json({ access_token: "sse-token", token_type: "Bearer", expires_in: 3600 })
+        }
+        if (pathname === "/sse") {
+          if (request.method === "POST") return new Response(null, { status: 405 })
+          if (request.headers.get("authorization") !== "Bearer sse-token") {
+            return new Response(null, { status: 401 })
+          }
+          // Authenticated SSE endpoint returns 401 on subsequent connect if needed; here respond 200 SSE stream.
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("event: endpoint\ndata: /sse-msg\n\n"))
+            },
+          })
+          return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+        }
+        if (pathname === "/mcp") {
+          if (request.headers.get("authorization") !== "Bearer sse-token") {
+            return new Response(null, { status: 401 })
+          }
+          if (request.method !== "POST") return new Response(null, { status: 405 })
+          const msg = (await request.json()) as { id?: number; method: string }
+          if (msg.id == null) return new Response(null, { status: 202 })
+          const result =
+            msg.method === "initialize"
+              ? {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "mcp", version: "1" },
+                }
+              : { tools: [{ name: "act", inputSchema: { type: "object" } }] }
+          return Response.json({ jsonrpc: "2.0", id: msg.id, result })
+        }
+        return new Response(null, { status: 404 })
+      },
+    })
+
+    McpOAuth.configure({
+      read: () => stored,
+      write: async (value) => {
+        stored = value
+      },
+      async open(url) {
+        const query = new URL(url).searchParams
+        await fetch(`${query.get("redirect_uri")}?code=ok&state=${query.get("state")}`)
+      },
+    })
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        tokenGate?.resolve()
+        HostMcp.set({})
+        await McpOAuth.reset()
+        await server.stop(true)
+      }),
+    )
+
+    yield* provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const mcp = yield* MCP.Service
+
+        // 1. Host-owned disabled remote server reports supportsOAuth === false (avoids HTTP 500).
+        HostMcp.set({
+          hostDisabled: { type: "remote", url: `${server.url.origin}/mcp`, enabled: false },
+        })
+        expect(yield* mcp.supportsOAuth("hostDisabled")).toBe(false)
+
+        // 2. Host-owned remote server changed via HostMcp.set() retires old grant in refreshHost().
+        const hostCfgA = { type: "remote" as const, url: `${server.url.origin}/mcp`, oauth: { clientId: "host-a" } }
+        HostMcp.set({ hostAuth: hostCfgA })
+        expect(yield* mcp.authenticate("hostAuth")).toEqual({ status: "connected", oauth: true })
+        expect(McpOAuth.current().authorized("hostAuth", hostCfgA)).toBe(true)
+        HostMcp.set({ hostAuth: { ...hostCfgA, oauth: { clientId: "host-b" } } })
+        yield* mcp.status()
+        expect(McpOAuth.current().authorized("hostAuth", hostCfgA)).toBe(false)
+        HostMcp.set({})
+
+        // 3. startAuth() falls back to SSE (POST 405 -> GET 401), binds callback with active state,
+        //    and hitting the loopback callback URL completes auth instead of returning 400.
+        const sseCfg = { type: "remote" as const, url: `${server.url.origin}/sse`, oauth: { clientId: "sse-id" } }
+        yield* mcp.add("sseStart", sseCfg)
+        const started = yield* mcp.startAuth("sseStart")
+        expect(started.authorizationUrl).toContain(`${server.url.origin}/auth`)
+        const params = new URL(started.authorizationUrl).searchParams
+        const cbRes = yield* Effect.promise(() =>
+          fetch(`${params.get("redirect_uri")}?code=cb-ok&state=${params.get("state")}`),
+        )
+        expect(cbRes.status).toBe(200)
+        // Wait briefly for the passive callback handler to finish exchanging & releasing the callback server.
+        yield* Effect.promise(async () => {
+          for (let i = 0; i < 50 && !McpOAuth.current().authorized("sseStart", sseCfg); i++) {
+            await Bun.sleep(20)
+          }
+        })
+        expect(McpOAuth.current().authorized("sseStart", sseCfg)).toBe(true)
+        expect(McpOAuthCallback.isRunning()).toBe(false)
+
+        // 4. Superseded finishAuth() must NOT write the obsolete grant to storage, and failed finishAuth() releases callback.
+        const mcpCfg = { type: "remote" as const, url: `${server.url.origin}/mcp`, oauth: { clientId: "m1" } }
+        yield* mcp.add("raceSrv", mcpCfg)
+        yield* mcp.startAuth("raceSrv")
+        tokenEntered = Promise.withResolvers<void>()
+        tokenGate = Promise.withResolvers<void>()
+        const finishing = yield* Effect.forkChild(mcp.finishAuth("raceSrv", "stale-code"))
+        yield* Effect.promise(() => tokenEntered!.promise)
+        // Supersede by calling removeAuth before token exchange finishes.
+        yield* mcp.removeAuth("raceSrv")
+        tokenGate.resolve()
+        tokenGate = undefined
+        tokenEntered = undefined
+        const finishRes = yield* Fiber.join(finishing)
+        expect(finishRes).toEqual({ status: "failed", error: "OAuth attempt superseded" })
+        expect(McpOAuth.current().authorized("raceSrv", mcpCfg)).toBe(false)
+        expect(McpOAuthCallback.isRunning()).toBe(false)
+
+        // Failed finishAuth() cleans up pending attempt & releases callback port.
+        yield* mcp.startAuth("raceSrv")
+        failToken = true
+        const failedFinish = yield* mcp.finishAuth("raceSrv", "bad-code")
+        failToken = false
+        expect(failedFinish).toEqual({ status: "failed", error: "OAuth completion failed" })
+        expect(McpOAuthCallback.isRunning()).toBe(false)
+
+        // 5. removeAuth() clears grants saved under a prior config key even after config URL/clientId changed.
+        const oldCfg = { type: "remote" as const, url: `${server.url.origin}/mcp`, oauth: { clientId: "old-id" } }
+        yield* mcp.add("editedSrv", oldCfg)
+        expect(yield* mcp.authenticate("editedSrv")).toEqual({ status: "connected", oauth: true })
+        expect(McpOAuth.current().authorized("editedSrv", oldCfg)).toBe(true)
+        // Simulate external grant leftover under oldCfg while config now has new-id:
+        const rawBefore = stored
+        yield* mcp.add("editedSrv", { ...oldCfg, oauth: { clientId: "new-id" } })
+        stored = rawBefore
+        expect(McpOAuth.current().authorized("editedSrv", oldCfg)).toBe(true)
+        yield* mcp.removeAuth("editedSrv")
+        expect(McpOAuth.current().authorized("editedSrv", oldCfg)).toBe(false)
+      }),
+    )
+  }),
+)
+
+it.live("onToolFailure still records session incident even if pruneStaleClients() removes s.clients[name] mid-failure", () =>
+  Effect.gen(function* () {
+    let stored: string | undefined
+    let onClearGrant: (() => Promise<void>) | undefined
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const { origin, pathname } = new URL(request.url)
+        if (pathname === "/.well-known/oauth-protected-resource/mcp") {
+          return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] })
+        }
+        if (pathname === "/.well-known/oauth-authorization-server") {
+          return Response.json({
+            issuer: origin,
+            authorization_endpoint: `${origin}/auth`,
+            token_endpoint: `${origin}/token`,
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          })
+        }
+        if (pathname === "/token") {
+          return Response.json({ access_token: "race-tok", token_type: "Bearer", expires_in: 3600 })
+        }
+        if (request.method !== "POST") return new Response(null, { status: 405 })
+        const msg = (await request.json()) as { id?: number; method: string }
+        if (msg.id == null) return new Response(null, { status: 202 })
+        if (msg.method === "tools/call" || request.headers.get("authorization") !== "Bearer race-tok") {
+          return new Response(null, { status: 401 })
+        }
+        const result =
+          msg.method === "initialize"
+            ? {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {} },
+                serverInfo: { name: "race-incident", version: "1" },
+              }
+            : { tools: [{ name: "ping", inputSchema: { type: "object" } }] }
+        return Response.json({ jsonrpc: "2.0", id: msg.id, result })
+      },
+    })
+
+    McpOAuth.configure({
+      read: () => stored,
+      write: async (value) => {
+        stored = value
+        if (value === undefined && onClearGrant) {
+          const hook = onClearGrant
+          onClearGrant = undefined
+          await hook()
+        }
+      },
+      async open(url) {
+        const query = new URL(url).searchParams
+        await fetch(`${query.get("redirect_uri")}?code=ok&state=${query.get("state")}`)
+      },
+    })
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        await McpOAuth.reset()
+        await server.stop(true)
+      }),
+    )
+
+    yield* provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const mcp = yield* MCP.Service
+        const bridge = yield* EffectBridge.make()
+        const cfg = { type: "remote" as const, url: `${server.url.origin}/mcp`, oauth: { clientId: "race-c" } }
+        yield* mcp.add("raced", cfg)
+        expect(yield* mcp.authenticate("raced")).toEqual({ status: "connected", oauth: true })
+
+        const ctx = { sessionId: "ses_pruned_race", turnId: "t_race", actorId: "main" }
+        const tools = yield* mcp.tools(ctx)
+        // Simulate concurrent GET /mcp polling pruning the expired client right as grant is cleared,
+        // before tools/call unwinds into onToolFailure.
+        onClearGrant = async () => {
+          await bridge.promise(mcp.status())
+        }
+        yield* Effect.promise(async () => {
+          await expect(
+            Promise.resolve(tools.raced_ping.execute!({}, { toolCallId: "call_race", messages: [] })),
+          ).rejects.toThrow()
+        })
+        expect((yield* mcp.clients()).raced).toBeUndefined()
+        expect(yield* mcp.oauthIncident!(ctx.sessionId)).toBe("raced")
+        yield* MCP.releaseTurnClients(ctx)
       }),
     )
   }),

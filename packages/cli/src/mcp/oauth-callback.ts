@@ -19,7 +19,7 @@ export function parseRedirectUri(redirectUri?: string): { host: string; port: nu
 
   try {
     const url = new URL(redirectUri)
-    const host = url.hostname === "localhost" ? "localhost" : "127.0.0.1"
+    const host = url.hostname.toLowerCase() === "localhost" ? "localhost" : "127.0.0.1"
     const port = url.port ? parseInt(url.port, 10) : url.protocol === "https:" ? 443 : 80
     const path = url.pathname || OAUTH_CALLBACK_PATH
     return { host, port, path }
@@ -92,6 +92,7 @@ interface PendingAuth {
 let server: ReturnType<typeof createServer> | undefined
 let ipv6Server: ReturnType<typeof createServer> | undefined
 let lifecycle: Promise<void> = Promise.resolve()
+const activeLeases = new Set<symbol>()
 const pendingAuths = new Map<string, PendingAuth>()
 // Reverse index: mcpName → oauthState, so cancelPending(mcpName) can
 // find the right entry in pendingAuths (which is keyed by oauthState).
@@ -123,8 +124,9 @@ function handleRequest(req: IncomingMessage, res: ServerResponse) {
   res.setHeader("Cache-Control", "no-store")
   res.setHeader("Referrer-Policy", "no-referrer")
   res.setHeader("Connection", "close")
+  const hostHeader = (req.headers.host ?? "").toLowerCase()
   const allowedHosts = [`127.0.0.1:${currentPort}`, `localhost:${currentPort}`, `[::1]:${currentPort}`]
-  if (req.method !== "GET" || !allowedHosts.includes(req.headers.host ?? "")) {
+  if (req.method !== "GET" || !allowedHosts.includes(hostHeader)) {
     res.writeHead(400).end("Invalid OAuth callback")
     return
   }
@@ -191,21 +193,29 @@ function handleRequest(req: IncomingMessage, res: ServerResponse) {
   clearTimeout(pending.timeout)
   pendingAuths.delete(state)
   cleanupStateIndex(state)
-  // Flush the HTML page to the browser before settling the pending promise so an
-  // immediate server stop/closeAllConnections does not reset the response socket.
+
+  // Flush the HTML page before settling the pending promise, while also settling
+  // on premature socket close so a disconnected client never hangs until timeout.
+  let settled = false
+  const settle = (fn: () => void) => () => {
+    if (settled) return
+    settled = true
+    fn()
+  }
+
   if (!code) {
     const errorMsg = "Authorization denied"
+    const rejectOnce = settle(() => pending.reject(new Error(errorMsg)))
+    res.once("close", rejectOnce)
     res.writeHead(200, { "Content-Type": "text/html" })
-    res.end(HTML_ERROR(errorMsg), () => {
-      pending.reject(new Error(errorMsg))
-    })
+    res.end(HTML_ERROR(errorMsg), rejectOnce)
     return
   }
 
+  const resolveOnce = settle(() => pending.resolve(code))
+  res.once("close", resolveOnce)
   res.writeHead(200, { "Content-Type": "text/html" })
-  res.end(HTML_SUCCESS, () => {
-    pending.resolve(code)
-  })
+  res.end(HTML_SUCCESS, resolveOnce)
 }
 
 async function closeServer(instance: ReturnType<typeof createServer> | undefined): Promise<void> {
@@ -221,6 +231,7 @@ async function stopLocked(): Promise<void> {
   const currentV6 = ipv6Server
   server = undefined
   ipv6Server = undefined
+  activeLeases.clear()
   if (current || currentV6) {
     await Promise.all([closeServer(current), closeServer(currentV6)])
     log.info("oauth callback server stopped")
@@ -253,68 +264,101 @@ function bindLoopback(
   })
 }
 
+async function ensureIpv6Companion(port: number): Promise<void> {
+  if (ipv6Server) return
+  try {
+    ipv6Server = (await bindLoopback(port, "::1")).created
+  } catch {
+    // IPv4-only environments or already-dual-stack sockets continue on 127.0.0.1.
+  }
+}
+
 export interface EnsureRunningOptions {
   /** When true, fall back to an ephemeral 127.0.0.1 port if the default port is busy. */
   allowFallback?: boolean
+}
+
+export interface CallbackLease {
+  url: string
+  release: () => Promise<void>
+}
+
+async function ensureRunningLocked(redirectUri?: string, opts?: EnsureRunningOptions): Promise<string> {
+  const { host, port, path } = parseRedirectUri(redirectUri)
+  const allowFallback = opts?.allowFallback === true && !redirectUri
+
+  if (server) {
+    if (allowFallback && currentPath === path) {
+      if (host === "localhost") await ensureIpv6Companion(currentPort)
+      return `http://${host}:${currentPort}${currentPath}`
+    }
+    if (!allowFallback && currentPort === port && currentPath === path) {
+      currentHost = host
+      if (host === "localhost") await ensureIpv6Companion(currentPort)
+      return `http://${host}:${currentPort}${currentPath}`
+    }
+    if (pendingAuths.size > 0 || activeLeases.size > 0) {
+      throw new Error("OAuth callback server is busy on another endpoint")
+    }
+    log.info("stopping oauth callback server to reconfigure", { oldPort: currentPort, newPort: port })
+    await stopLocked()
+  }
+
+  let bound: { created: ReturnType<typeof createServer>; port: number }
+  try {
+    bound = await bindLoopback(port, "127.0.0.1")
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === "EADDRINUSE") {
+      if (!allowFallback) {
+        throw new Error("OAuth callback port is in use")
+      }
+      log.info("default oauth callback port in use, falling back to ephemeral port", { port })
+      bound = await bindLoopback(0, "127.0.0.1")
+    } else {
+      throw err
+    }
+  }
+
+  server = bound.created
+  currentHost = host
+  currentPort = bound.port
+  currentPath = path
+  if (host === "localhost") {
+    await ensureIpv6Companion(bound.port)
+  }
+  log.info("oauth callback server started", { port: currentPort, path: currentPath, ipv6: Boolean(ipv6Server) })
+  return `http://${currentHost}:${currentPort}${currentPath}`
 }
 
 /**
  * Start (or reuse) the loopback OAuth callback server and return the exact bound callback URL.
  */
 export function ensureRunning(redirectUri?: string, opts?: EnsureRunningOptions): Promise<string> {
+  return enqueue(() => ensureRunningLocked(redirectUri, opts))
+}
+
+/**
+ * Start (or reuse) the loopback OAuth callback server and hold a ref-counted lease until
+ * `release()` is invoked. While any lease is held, `stopIfIdle()` will not stop the listener.
+ */
+export function acquire(redirectUri?: string, opts?: EnsureRunningOptions): Promise<CallbackLease> {
   return enqueue(async () => {
-    const { host, port, path } = parseRedirectUri(redirectUri)
-    const allowFallback = opts?.allowFallback === true && !redirectUri
-
-    if (server) {
-      if (allowFallback && currentPath === path) {
-        return `http://${host}:${currentPort}${currentPath}`
-      }
-      if (!allowFallback && currentPort === port && currentPath === path) {
-        currentHost = host
-        return `http://${host}:${currentPort}${currentPath}`
-      }
-      if (pendingAuths.size > 0) {
-        throw new Error("OAuth callback server is busy on another endpoint")
-      }
-      log.info("stopping oauth callback server to reconfigure", { oldPort: currentPort, newPort: port })
-      await stopLocked()
-    }
-
-    let bound: { created: ReturnType<typeof createServer>; port: number }
-    try {
-      bound = await bindLoopback(port, "127.0.0.1")
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code
-      if (code === "EADDRINUSE") {
-        if (!allowFallback) {
-          throw new Error("OAuth callback port is in use")
+    const url = await ensureRunningLocked(redirectUri, opts)
+    const lease = Symbol("oauth-callback-lease")
+    activeLeases.add(lease)
+    let released = false
+    const release = () => {
+      if (released) return Promise.resolve()
+      released = true
+      return enqueue(async () => {
+        activeLeases.delete(lease)
+        if (pendingAuths.size === 0 && activeLeases.size === 0) {
+          await stopLocked()
         }
-        log.info("default oauth callback port in use, falling back to ephemeral port", { port })
-        bound = await bindLoopback(0, "127.0.0.1")
-      } else {
-        throw err
-      }
+      })
     }
-
-    // When a custom redirect URI uses `localhost`, also listen on IPv6 ::1 when available
-    // so clients resolving localhost to ::1 can complete the callback.
-    let v6: ReturnType<typeof createServer> | undefined
-    if (host === "localhost") {
-      try {
-        v6 = (await bindLoopback(bound.port, "::1")).created
-      } catch {
-        // IPv4-only environments or dual-stack sockets are fine on 127.0.0.1.
-      }
-    }
-
-    server = bound.created
-    ipv6Server = v6
-    currentHost = host
-    currentPort = bound.port
-    currentPath = path
-    log.info("oauth callback server started", { port: currentPort, path: currentPath, ipv6: Boolean(v6) })
-    return `http://${currentHost}:${currentPort}${currentPath}`
+    return { url, release }
   })
 }
 
@@ -347,7 +391,7 @@ export function cancelPending(mcpName: string): void {
 }
 
 export function hasPending(): boolean {
-  return pendingAuths.size > 0
+  return pendingAuths.size > 0 || activeLeases.size > 0
 }
 
 export async function isPortInUse(port: number = OAUTH_CALLBACK_PORT): Promise<boolean> {
@@ -367,10 +411,10 @@ export function stop(): Promise<void> {
   return enqueue(stopLocked)
 }
 
-/** Stop the callback listener only when no pending OAuth states remain. */
+/** Stop the callback listener only when no pending OAuth states or active leases remain. */
 export function stopIfIdle(): Promise<void> {
   return enqueue(async () => {
-    if (pendingAuths.size > 0) return
+    if (pendingAuths.size > 0 || activeLeases.size > 0) return
     await stopLocked()
   })
 }

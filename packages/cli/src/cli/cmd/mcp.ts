@@ -2,7 +2,7 @@ import { cmd } from "./cmd"
 import * as prompts from "@clack/prompts"
 import { UI } from "../ui"
 import { MCP } from "../../mcp"
-import { McpOAuth, type Registration } from "../../mcp/remote-oauth"
+import { McpOAuth, enabled as allowsOAuth, type Registration } from "../../mcp/remote-oauth"
 import { Config } from "../../config"
 import { ConfigMCP } from "../../config/mcp"
 import { Instance } from "../../project/instance"
@@ -64,7 +64,7 @@ function sourceLabel(config: Config.Info, name: string) {
 
 function oauthServers(config: Config.Info) {
   return configuredServers(config).filter(
-    (entry): entry is [string, McpRemote] => isMcpRemote(entry[1]) && entry[1].oauth !== false,
+    (entry): entry is [string, McpRemote] => allowsOAuth(entry[1]),
   )
 }
 
@@ -260,7 +260,7 @@ export const McpAuthCommand = cmd({
           return
         }
 
-        if (!isMcpRemote(serverConfig) || serverConfig.oauth === false) {
+        if (!isMcpConfigured(serverConfig) || !allowsOAuth(serverConfig)) {
           prompts.log.error(`MCP server ${serverName} is not an OAuth-capable remote server`)
           prompts.outro("Done")
           return
@@ -735,7 +735,9 @@ export const McpDebugCommand = cmd({
             prompts.log.info("Discovering OAuth metadata (RFC 9728 / RFC 8414)...")
 
             try {
-              const discovered = await McpOAuth.current().discoverMetadata(serverName, serverConfig)
+              const discovered = await McpOAuth.current().discoverMetadata(serverName, serverConfig, {
+                wwwAuthenticate: wwwAuth,
+              })
               prompts.log.info(`  Issuer: ${discovered.issuer}`)
               prompts.log.info(`  Authorization endpoint: ${discovered.authorizationEndpoint}`)
               prompts.log.info(`  Token endpoint: ${discovered.tokenEndpoint}`)

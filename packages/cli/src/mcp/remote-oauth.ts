@@ -54,6 +54,7 @@ export interface PreparedAuth {
   oauthState: string
   resource?: URL
   metadataUrl?: string
+  releaseCallback?: () => Promise<void>
 }
 
 export interface StoredGrantSummary {
@@ -431,11 +432,17 @@ export class RemoteOAuth {
     }
   }
 
-  private async discover(name: string, config: Remote, signal?: AbortSignal, stored?: Grant) {
+  private async discover(
+    name: string,
+    config: Remote,
+    signal?: AbortSignal,
+    stored?: Grant,
+    challengeOverride?: ReturnType<typeof sdk.extractWWWAuthenticateParams>,
+  ) {
     const url = safe(new URL(config.url), true)
     const loopback = url.protocol === "http:"
     const fetchFn = buildFetchFn(loopback, signal)
-    const challenge = this.challenges.get(key(name, config))
+    const challenge = challengeOverride ?? this.challenges.get(key(name, config))
     const resourceMetadataUrl =
       challenge?.resourceMetadataUrl ?? (stored?.metadataUrl ? new URL(stored.metadataUrl) : undefined)
     const {
@@ -472,8 +479,17 @@ export class RemoteOAuth {
     return { issuer, metadata, resource, scope, fetchFn, metadataUrl: resourceMetadataUrl?.href }
   }
 
-  async discoverMetadata(name: string, config: Remote, signal?: AbortSignal) {
-    const { issuer, metadata, resource, scope } = await this.discover(name, config, signal)
+  async discoverMetadata(
+    name: string,
+    config: Remote,
+    opts?: AbortSignal | { signal?: AbortSignal; wwwAuthenticate?: string | null },
+  ) {
+    const signal = opts instanceof AbortSignal ? opts : opts?.signal
+    const wwwAuth = opts instanceof AbortSignal ? undefined : opts?.wwwAuthenticate
+    const challenge = wwwAuth
+      ? sdk.extractWWWAuthenticateParams(new Response(null, { status: 401, headers: { "www-authenticate": wwwAuth } }))
+      : undefined
+    const { issuer, metadata, resource, scope } = await this.discover(name, config, signal, undefined, challenge)
     return {
       issuer: issuer.href,
       authorizationEndpoint: metadata.authorization_endpoint,
@@ -489,10 +505,8 @@ export class RemoteOAuth {
 
   /**
    * Prepare an OAuth PKCE authorization request. Resolves and validates the client
-   * registration strategy BEFORE binding any loopback port. Ephemeral port fallback
-   * is only enabled for dynamic client registration (DCR) where the bound URI is
-   * registered dynamically; CIMD and pre-registered clients strictly bind their
-   * configured/default callback port to avoid redirect_uri_mismatch.
+   * registration strategy BEFORE binding any loopback port. Acquires a ref-counted
+   * callback lease and rolls it back if registration, authorization, or cancellation fails.
    */
   async prepareAuth(
     name: string,
@@ -522,69 +536,89 @@ export class RemoteOAuth {
     signal?.throwIfAborted()
 
     let redirectUrl: URL
+    let releaseCallback: (() => Promise<void>) | undefined
     if (!bindCallback) {
       redirectUrl = configuredRedirect ?? new URL(callback)
     } else if (configuredRedirect) {
-      redirectUrl = new URL(await McpOAuthCallback.ensureRunning(configuredRedirect.href))
+      const lease = await McpOAuthCallback.acquire(configuredRedirect.href)
+      redirectUrl = new URL(lease.url)
+      releaseCallback = lease.release
     } else if (choice === dynamicRegistration) {
       // DCR registers the exact redirect_uri dynamically, so ephemeral fallback is safe when 19876 is busy.
-      redirectUrl = new URL(await McpOAuthCallback.ensureRunning(undefined, { allowFallback: true }))
+      const lease = await McpOAuthCallback.acquire(undefined, { allowFallback: true })
+      redirectUrl = new URL(lease.url)
+      releaseCallback = lease.release
     } else {
       // Pre-registered clients and CIMD declare fixed redirect_uris; do not silently switch to a random port.
-      redirectUrl = new URL(await McpOAuthCallback.ensureRunning(callback))
+      const lease = await McpOAuthCallback.acquire(callback)
+      redirectUrl = new URL(lease.url)
+      releaseCallback = lease.release
     }
 
-    signal?.throwIfAborted()
-    const state = randomBytes(32).toString("hex")
-    const client: OAuthClientInformationMixed =
-      choice === dynamicRegistration
-        ? await sdk.registerClient(issuer, {
-            metadata,
-            fetchFn,
-            clientMetadata: {
-              client_name: this.clientName,
-              redirect_uris: [redirectUrl.href],
-              grant_types: ["authorization_code", "refresh_token"],
-              response_types: ["code"],
-              token_endpoint_auth_method: "none",
-              scope,
-            },
-          })
-        : {
-            client_id: choice,
-            ...(choice === options.clientId && options.clientSecret ? { client_secret: options.clientSecret } : {}),
-          }
+    try {
+      signal?.throwIfAborted()
+      const state = randomBytes(32).toString("hex")
+      const client: OAuthClientInformationMixed =
+        choice === dynamicRegistration
+          ? await sdk.registerClient(issuer, {
+              metadata,
+              fetchFn,
+              clientMetadata: {
+                client_name: this.clientName,
+                redirect_uris: [redirectUrl.href],
+                grant_types: ["authorization_code", "refresh_token"],
+                response_types: ["code"],
+                token_endpoint_auth_method: "none",
+                scope,
+              },
+            })
+          : {
+              client_id: choice,
+              ...(choice === options.clientId && options.clientSecret ? { client_secret: options.clientSecret } : {}),
+            }
 
-    const { authorizationUrl, codeVerifier } = await sdk.startAuthorization(issuer, {
-      metadata,
-      clientInformation: client,
-      state,
-      redirectUrl,
-      resource,
-      scope,
-    })
-    signal?.throwIfAborted()
+      const { authorizationUrl, codeVerifier } = await sdk.startAuthorization(issuer, {
+        metadata,
+        clientInformation: client,
+        state,
+        redirectUrl,
+        resource,
+        scope,
+      })
+      signal?.throwIfAborted()
 
-    return {
-      name,
-      config,
-      issuer,
-      metadata,
-      client,
-      codeVerifier,
-      redirectUrl,
-      authorizationUrl,
-      oauthState: state,
-      resource,
-      metadataUrl,
+      return {
+        name,
+        config,
+        issuer,
+        metadata,
+        client,
+        codeVerifier,
+        redirectUrl,
+        authorizationUrl,
+        oauthState: state,
+        resource,
+        metadataUrl,
+        releaseCallback,
+      }
+    } catch (error) {
+      await releaseCallback?.().catch(() => {})
+      throw error
     }
   }
 
   /**
    * Exchange an authorization code for tokens using a previously prepared PKCE attempt
-   * and persist the rotating grant.
+   * and persist the rotating grant. When `shouldCommit` returns false inside the serialized
+   * write turn, the grant is rejected before touching credential storage.
    */
-  async exchangePrepared(prepared: PreparedAuth, authorizationCode: string, signal?: AbortSignal): Promise<Grant> {
+  async exchangePrepared(
+    prepared: PreparedAuth,
+    authorizationCode: string,
+    opts?: AbortSignal | { signal?: AbortSignal; shouldCommit?: () => boolean },
+  ): Promise<Grant> {
+    const signal = opts instanceof AbortSignal ? opts : opts?.signal
+    const shouldCommit = opts instanceof AbortSignal ? undefined : opts?.shouldCommit
     const loopback = safe(new URL(prepared.config.url), true).protocol === "http:"
     const fetchFn = buildFetchFn(loopback, signal)
     const tokens = await sdk.exchangeAuthorization(prepared.issuer, {
@@ -603,6 +637,9 @@ export class RemoteOAuth {
       id,
       () => {
         signal?.throwIfAborted()
+        if (shouldCommit && !shouldCommit()) {
+          throw new Error("OAuth attempt superseded")
+        }
         saved = withTokens(
           {
             name: prepared.name,
@@ -637,10 +674,10 @@ export class RemoteOAuth {
     }
     externalSignal?.addEventListener("abort", onExternalAbort, { once: true })
     this.attempts.set(name, attempt)
-    let boundCallback = false
+    let releaseCallback: (() => Promise<void>) | undefined
     try {
       const prepared = await this.prepareAuth(name, config, { mode, bindCallback: true, signal })
-      boundCallback = true
+      releaseCallback = prepared.releaseCallback
       signal.throwIfAborted()
       const pending = McpOAuthCallback.waitForCallback(prepared.oauthState, name)
       attempt.url = prepared.authorizationUrl.href
@@ -662,8 +699,7 @@ export class RemoteOAuth {
     } finally {
       externalSignal?.removeEventListener("abort", onExternalAbort)
       if (this.attempts.get(name) === attempt) this.cancel(name)
-      // Release the loopback port only if this attempt bound it and no other OAuth logins remain.
-      if (boundCallback && !this.attempts.size) await McpOAuthCallback.stopIfIdle()
+      await releaseCallback?.().catch(() => {})
     }
   }
 

@@ -509,3 +509,61 @@ test("CIMD and pre-registered clients refuse random-port fallback when 19876 is 
     await new Promise<void>((resolve) => blocker.close(() => resolve()))
   }
 })
+
+test("DCR failure rolls back acquired callback lease and discoverMetadata honors WWW-Authenticate", async () => {
+  let stored: string | undefined
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const u = new URL(req.url)
+      if (u.pathname === "/custom-prm.json") {
+        return Response.json({
+          resource: `${u.origin}/mcp`,
+          authorization_servers: [u.origin],
+          scopes_supported: ["from-prm"],
+        })
+      }
+      if (u.pathname === "/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: u.origin,
+          authorization_endpoint: `${u.origin}/auth`,
+          token_endpoint: `${u.origin}/token`,
+          registration_endpoint: `${u.origin}/register`,
+          response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
+        })
+      }
+      if (u.pathname === "/register") {
+        return new Response("registration failed", { status: 500 })
+      }
+      return new Response(null, { status: 404 })
+    },
+  })
+
+  const manager = new RemoteOAuth({
+    read: () => stored,
+    write: async (value) => {
+      stored = value
+    },
+    async open() {},
+  })
+  const cfg = { type: "remote" as const, url: `${server.url.origin}/mcp` }
+
+  try {
+    // discoverMetadata uses non-default resource_metadata + scope from WWW-Authenticate.
+    const meta = await manager.discoverMetadata("debug-srv", cfg, {
+      wwwAuthenticate: `Bearer resource_metadata="${server.url.origin}/custom-prm.json", scope="custom:read"`,
+    })
+    expect(meta.resource).toBe(`${server.url.origin}/mcp`)
+    expect(meta.scope).toBe("custom:read")
+    expect(meta.supportsDcr).toBe(true)
+
+    // DCR failure after callback lease acquisition must release and stop the callback server.
+    await expect(manager.login("dcr-fail", cfg, "dcr")).rejects.toThrow()
+    expect(McpOAuthCallback.isRunning()).toBe(false)
+  } finally {
+    await manager.close()
+    await server.stop(true)
+  }
+})

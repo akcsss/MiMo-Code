@@ -123,6 +123,30 @@ describe("OAuth callback navigation", () => {
     expect(McpOAuthCallback.isRunning()).toBe(false)
   })
 
+  test("acquire() lease keeps callback server alive across concurrent stopIfIdle() before waitForCallback(), and accepts mixed-case localhost Host", async () => {
+    const lease = await McpOAuthCallback.acquire(redirect)
+    try {
+      // Even with zero pendingAuths (e.g. mid-DCR), stopIfIdle() must not tear down the leased server.
+      await McpOAuthCallback.stopIfIdle()
+      expect(McpOAuthCallback.isRunning()).toBe(true)
+
+      // Reusing the same port with `localhost` accepts mixed-case Host header.
+      const localhostRedirect = "http://localhost:18000/custom/callback"
+      const lease2 = await McpOAuthCallback.acquire(localhostRedirect)
+      const pending = McpOAuthCallback.waitForCallback("mixed-case", "example")
+      const res = await send(`${localhostRedirect}?state=mixed-case&code=ok-lc`, { Host: "LOCALHOST:18000" })
+      expect(res.status).toBe(200)
+      expect(await pending).toBe("ok-lc")
+
+      await lease2.release()
+      // First lease is still held, so server remains running until it releases too.
+      expect(McpOAuthCallback.isRunning()).toBe(true)
+    } finally {
+      await lease.release()
+    }
+    expect(McpOAuthCallback.isRunning()).toBe(false)
+  })
+
   test("supports navigation without fetch metadata and rejects replay of denial", async () => {
     await McpOAuthCallback.ensureRunning(redirect)
     const first = McpOAuthCallback.waitForCallback("pending", "example").catch(() => undefined)
