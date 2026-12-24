@@ -96,6 +96,14 @@ test("loopback PKCE, rotation, concurrent refresh, revocation and stale callback
     expect(restarted.expired("example", config)).toBe(true)
     expect(stored ?? "").not.toContain("second")
     expect(McpOAuthCallback.isRunning()).toBe(false)
+    await restarted.login("example", config, "auto")
+    const oldTransport = restarted.transport("example", config)
+    await restarted.configurationChanged("example", config, { ...config, url: server.url.origin + "/other" })
+    expect(restarted.authorized("example", config)).toBe(false)
+    await restarted.login("example", config, "auto")
+    await expect(oldTransport(config.url)).rejects.toThrow()
+    expect(calls).toBe(3)
+    await restarted.forget("example", config)
     host.open = async () => {
       restarted.cancel("example")
     }

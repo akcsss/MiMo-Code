@@ -19,6 +19,7 @@ export type Registration = "auto" | "cimd" | "dcr"
 type Remote = ConfigMCP.Remote
 type Choice = { clientId?: string; cimd?: string; supportsCimd: boolean; dcr: boolean }
 type Grant = {
+  generation: string
   client: OAuthClientInformationMixed
   tokens: OAuthTokens
   expires?: number
@@ -91,6 +92,9 @@ export class RemoteOAuth {
   }
   private grant(name: string, config: Remote) {
     return this.all()[key(name, config)]
+  }
+  generation(name: string, config: Remote) {
+    return this.grant(name, config)?.generation
   }
   authorized(name: string, config: Remote) {
     return Boolean(this.grant(name, config))
@@ -256,12 +260,14 @@ export class RemoteOAuth {
         fetchFn,
       })
       const id = key(name, config)
+      const generation = randomBytes(16).toString("hex")
       await this.mutate(id, () => {
         signal.throwIfAborted()
         return withTokens(
           {
             client,
             tokens,
+            generation,
             issuer: issuer.href,
             endpoint: metadata.token_endpoint,
             resource: resource?.href,
@@ -271,7 +277,7 @@ export class RemoteOAuth {
         )
       })
       if (signal.aborted) {
-        await this.mutate(id, (current) => (current?.tokens.access_token === tokens.access_token ? undefined : current))
+        await this.mutate(id, (current) => (current?.generation === generation ? undefined : current))
         signal.throwIfAborted()
       }
       this.invalid.delete(id)
@@ -284,16 +290,17 @@ export class RemoteOAuth {
 
   private refresh(name: string, config: Remote, grant: Grant) {
     const id = key(name, config)
-    const pending = this.refreshes.get(id)
+    const flight = id + ":" + grant.generation
+    const pending = this.refreshes.get(flight)
     if (pending) return pending
-    const task = this.rotate(name, config, grant).finally(() => this.refreshes.delete(id))
-    this.refreshes.set(id, task)
+    const task = this.rotate(name, config, grant).finally(() => this.refreshes.delete(flight))
+    this.refreshes.set(flight, task)
     return task
   }
   private async rotate(name: string, config: Remote, grant: Grant) {
     const id = key(name, config)
     const current = this.grant(name, config)
-    if (!current) throw new LoginRequired()
+    if (!current || current.generation !== grant.generation) throw new LoginRequired()
     if (current.tokens.access_token !== grant.tokens.access_token) return current
     try {
       if (!grant.tokens.refresh_token) throw new LoginRequired()
@@ -307,7 +314,8 @@ export class RemoteOAuth {
       })
       const next = withTokens(grant, tokens)
       await this.mutate(id, (latest) => {
-        if (latest?.tokens.refresh_token !== grant.tokens.refresh_token) throw new LoginRequired()
+        if (latest?.generation !== grant.generation || latest.tokens.refresh_token !== grant.tokens.refresh_token)
+          throw new LoginRequired()
         return next
       })
       return next
@@ -320,7 +328,8 @@ export class RemoteOAuth {
       )
         throw new Error("OAuth refresh unavailable")
       await this.mutate(id, (latest) => {
-        if (latest?.tokens.access_token !== grant.tokens.access_token) return latest
+        if (latest?.generation !== grant.generation || latest.tokens.access_token !== grant.tokens.access_token)
+          return latest
         this.invalid.add(id)
         return undefined
       })
@@ -329,13 +338,17 @@ export class RemoteOAuth {
   }
 
   transport(name: string, config: Remote) {
+    const generation = this.generation(name, config)
     return async (input: string | URL, init?: RequestInit) => {
       const id = key(name, config)
       let grant = this.grant(name, config)
+      if (generation !== grant?.generation) throw new LoginRequired()
       if (grant?.expires && grant.expires <= Date.now() + 5000) grant = await this.refresh(name, config, grant)
       const send = (active?: Grant) => {
         const headers = new Headers(init?.headers)
         if (active) {
+          if (active.generation !== generation || this.generation(name, config) !== generation)
+            throw new LoginRequired()
           if (new URL(input).origin !== new URL(config.url).origin) throw new Error("Invalid MCP origin")
           headers.set("Authorization", "Bearer " + active.tokens.access_token)
         }
@@ -367,7 +380,8 @@ export class RemoteOAuth {
       if (retried.status !== 401) return retried
       await retried.body?.cancel()
       await this.mutate(id, (current) => {
-        if (current?.tokens.access_token !== next.tokens.access_token) return current
+        if (current?.generation !== next.generation || current.tokens.access_token !== next.tokens.access_token)
+          return current
         this.invalid.add(id)
         return undefined
       })

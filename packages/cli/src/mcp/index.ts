@@ -366,6 +366,7 @@ function isMcpConfigured(entry: McpEntry): entry is ConfigMCP.Info {
 const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, "_")
 
 // Attribute failed tool calls to the retained client and its originating session.
+const grantGenerations = new WeakMap<MCPClient, string>()
 const onToolFailure = new WeakMap<MCPClient, (session: string) => void>()
 
 export function convertMcpTool(mcpTool: MCPToolDef, client: MCPClient, timeout?: number, context?: TurnContext): Tool {
@@ -602,6 +603,7 @@ export const layer = Layer.effect(
         )
       }
 
+      const generation = remote?.generation(key, mcp)
       const transports: Array<{ name: string; transport: TransportWithAuth }> = [
         {
           name: "StreamableHTTP",
@@ -685,6 +687,7 @@ export const layer = Layer.effect(
           }),
         )
         if (result) {
+          if (generation) grantGenerations.set(result.client, generation)
           log.info("connected", { key, transport: result.transportName })
           return { client: result.client as MCPClient | undefined, status: { status: "connected" } as Status }
         }
@@ -1112,20 +1115,24 @@ export const layer = Layer.effect(
       yield* refreshHost(s)
 
       const cfg = yield* cfgSvc.get()
-      const config = { ...cfg.mcp, ...s.added, ...HostMcp.get() }
+      const owned = HostMcp.get()
+      const config = { ...cfg.mcp, ...s.added, ...owned }
       const result: Record<string, Status> = {}
 
       for (const [key, mcp] of Object.entries(config)) {
         if (!isMcpConfigured(mcp)) continue
         const current = s.status[key] ?? { status: "disabled" }
         const oauth = HostMcp.oauth
-        if (oauth && allowsOAuth(mcp) && !HostMcp.get()[key] && current.status !== "disabled") {
+        if (oauth && allowsOAuth(mcp) && !owned[key] && current.status !== "disabled") {
           if (oauth.expired(key, mcp)) {
             result[key] = { status: "needs_auth", expired: true }
             continue
           }
-          if (current.status === "connected" && oauth.authorized(key, mcp)) {
-            result[key] = { ...current, oauth: true }
+          const client = s.clients[key]
+          const generation = client && grantGenerations.get(client)
+          if (current.status === "connected" && generation) {
+            result[key] =
+              generation === oauth.generation(key, mcp) ? { ...current, oauth: true } : { status: "needs_auth" }
             continue
           }
         }
@@ -1272,6 +1279,12 @@ export const layer = Layer.effect(
       for (const [clientName, client] of connectedClients) {
         const mcpConfig = config[clientName]
         const entry = mcpConfig && isMcpConfigured(mcpConfig) ? mcpConfig : undefined
+        const generation = grantGenerations.get(client)
+        if (
+          generation &&
+          (!entry || !allowsOAuth(entry) || generation !== HostMcp.oauth?.generation(clientName, entry))
+        )
+          continue
         const listed = s.defs[clientName]
         if (!listed) {
           log.warn("missing cached tools for connected server", { clientName })
@@ -1522,6 +1535,7 @@ export const layer = Layer.effect(
         resolved.hostOwned ||
         !allowsOAuth(resolved.mcp) ||
         !HostMcp.oauth?.authorized(name, resolved.mcp) ||
+        grantGenerations.get(s.clients[name]!) !== HostMcp.oauth.generation(name, resolved.mcp) ||
         s.status[name]?.status !== "connected"
       )
         return undefined
